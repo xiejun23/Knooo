@@ -198,10 +198,10 @@ func (a *app) report(w http.ResponseWriter, r *http.Request) {
 		if checkpoint.Consumed == len(item.Messages) {
 			result.Coverage.Ready++
 		}
-		roles := make(map[string]string, checkpoint.Consumed)
+		sources := make(map[string]*sessions.Message, checkpoint.Consumed)
 		during := make(map[string]int)
 		for index, message := range item.Messages[:checkpoint.Consumed] {
-			roles[message.ID] = message.Role
+			sources[message.ID] = &item.Messages[index]
 			if inReviewWindow(message.Timestamp, from, to) {
 				during[message.ID] = index
 			}
@@ -209,7 +209,7 @@ func (a *app) report(w http.ResponseWriter, r *http.Request) {
 		versions := make(map[string]string)
 		group := reportFactGroup{session: item, project: [3]string{item.Platform, item.WSL, projectPath(item)}}
 		for _, topic := range checkpoint.Topics {
-			entry, found := reportTopic(topic, roles, during)
+			entry, found := reportTopic(topic, sources, during)
 			if !found || reportNoise(entry) {
 				continue
 			}
@@ -275,9 +275,9 @@ func (a *app) report(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, result)
 }
 
-func reportTopic(topic distill.Topic, roles map[string]string, during map[string]int) (distill.Topic, bool) {
+func reportTopic(topic distill.Topic, sources map[string]*sessions.Message, during map[string]int) (distill.Topic, bool) {
 	if len(topic.ReviewHistory) == 0 {
-		return reportContribution(topic, roles, during, false)
+		return reportContribution(topic, sources, during, false)
 	}
 	var entry distill.Topic
 	found := false
@@ -285,7 +285,7 @@ func reportTopic(topic distill.Topic, roles map[string]string, during map[string
 		part, include := reportContribution(distill.Topic{
 			Title: topic.Problem, Problem: topic.Problem, Approach: change.Approach,
 			Outcome: change.Outcome, Status: change.Status, Evidence: change.Evidence,
-		}, roles, during, index > 0)
+		}, sources, during, index > 0)
 		if !include {
 			continue
 		}
@@ -303,15 +303,21 @@ func reportTopic(topic distill.Topic, roles map[string]string, during map[string
 	return entry, found
 }
 
-func reportContribution(topic distill.Topic, roles map[string]string, during map[string]int, continuation bool) (distill.Topic, bool) {
+func reportContribution(topic distill.Topic, sources map[string]*sessions.Message, during map[string]int, continuation bool) (distill.Topic, bool) {
 	var questions, answers []string
-	answerOutside := false
+	answerOutside, userOutcome := false, false
+	quote := topic.UserFeedbackQuote()
 	for _, id := range topic.Evidence {
 		_, inWindow := during[id]
-		switch roles[id] {
+		source := sources[id]
+		if source == nil {
+			continue
+		}
+		switch source.Role {
 		case "user":
 			if inWindow {
 				questions = append(questions, id)
+				userOutcome = userOutcome || distill.SupportsUserFeedback(source.Text, quote)
 			}
 		case "assistant":
 			if inWindow {
@@ -319,6 +325,19 @@ func reportContribution(topic distill.Topic, roles map[string]string, during map
 			} else {
 				answerOutside = true
 			}
+		}
+	}
+	if userOutcome {
+		if len(answers) == 0 || answerOutside {
+			topic.Approach = ""
+		}
+		topic.Evidence = append(questions, answers...)
+		return topic, true
+	}
+	if quote != "" {
+		topic.Outcome, topic.Status = "", ""
+		if len(answers) > 0 && topic.Approach != "" {
+			topic.Status = "observed"
 		}
 	}
 	if len(answers) > 0 && !answerOutside && (topic.Approach != "" || topic.Outcome != "" || topic.Status == "open") {
