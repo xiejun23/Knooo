@@ -25,6 +25,7 @@ import (
 
 type app struct {
 	mu             sync.RWMutex
+	folderPicker   sync.Mutex
 	refresh        sync.Mutex
 	lastScan       time.Time // Protected by refresh.
 	reader         *sessions.Store
@@ -74,6 +75,7 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
  CREATE TABLE IF NOT EXISTS archived_sessions (session TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS reviews (session TEXT PRIMARY KEY, revision TEXT NOT NULL, content TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS review_failures (session TEXT PRIMARY KEY, revision TEXT NOT NULL, consumed INTEGER NOT NULL, message TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS report_checkpoints (scope TEXT PRIMARY KEY, attempt TEXT NOT NULL, content TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS report_documents (scope TEXT PRIMARY KEY, report TEXT NOT NULL, report_revision INTEGER NOT NULL DEFAULT 1, draft TEXT, draft_revision INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS platform_logs (
    id INTEGER PRIMARY KEY, time TEXT NOT NULL, area TEXT NOT NULL, level TEXT NOT NULL,
@@ -84,7 +86,7 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
  CREATE TRIGGER IF NOT EXISTS keep_recent_platform_logs AFTER INSERT ON platform_logs
  BEGIN
    DELETE FROM platform_logs WHERE id <= (SELECT id FROM platform_logs ORDER BY id DESC LIMIT 1 OFFSET 1000);
- END;`)
+ END;` + usageSchema)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -93,6 +95,10 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
 		reader.SetCachePath(filepath.Join(data, "sessions-cache.v1.zst"))
 	}
 	a := &app{reader: reader, db: db, demo: demo, data: data, discoveryNonce: rand.Text(), sources: map[string][]string{}, keys: connectionKeys{values: map[string]string{}}}
+	if err := a.restoreUsageMarkets(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	var config string
 	if err := db.QueryRow(`SELECT content FROM settings WHERE name='sources'`).Scan(&config); err == nil {
 		if err := json.Unmarshal([]byte(config), &a.sources); err != nil {
@@ -112,6 +118,10 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
 			return nil, err
 		}
 		if err := a.demoLogs(time.Now()); err != nil {
+			db.Close()
+			return nil, err
+		}
+		if err := a.demoUsage(time.Now()); err != nil {
 			db.Close()
 			return nil, err
 		}
@@ -208,6 +218,8 @@ func (a *app) routes(ui http.Handler, version, changelog string) http.Handler {
 	mux.HandleFunc("GET /api/connections/discovery", a.discoveredModelConnections)
 	mux.HandleFunc("POST /api/connections/discovery", a.importModelConnection)
 	mux.HandleFunc("POST /api/models", a.providerModels)
+	mux.HandleFunc("GET /api/usage", a.usageDashboard)
+	mux.HandleFunc("POST /api/usage/price", a.setUsagePrice)
 	mux.HandleFunc("GET /api/search", a.search)
 	mux.HandleFunc("GET /api/search/matches", a.searchMatches)
 	mux.HandleFunc("GET /api/backup", a.exportBackup)
@@ -216,6 +228,11 @@ func (a *app) routes(ui http.Handler, version, changelog string) http.Handler {
 	mux.HandleFunc("POST /api/notes", a.saveNote)
 	mux.HandleFunc("GET /api/report", a.report)
 	mux.HandleFunc("POST /api/report", a.report)
+	mux.HandleFunc("GET /api/report/history", a.reportHistory)
+	mux.HandleFunc("GET /api/report/directory", a.reportDirectory)
+	mux.HandleFunc("POST /api/report/directory", a.reportDirectory)
+	mux.HandleFunc("POST /api/report/directory/pick", a.pickReportDirectory)
+	mux.HandleFunc("POST /api/report/directory/open", a.openReportDirectory)
 	mux.HandleFunc("GET /api/report/projects", a.reportProjects)
 	mux.HandleFunc("GET /api/report/document", a.savedReport)
 	mux.HandleFunc("POST /api/report/document", a.saveReportDraft)

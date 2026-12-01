@@ -99,8 +99,6 @@ export function ReportDocument({report,draft:edited,dirty,saving,canReplace,erro
 
  return <article className="report-document" aria-label="报告正文">
   <header className="report-document-head">
-   <div className="report-document-meta">
-    <span>{period}{project && ` · ${project}`}</span>
     <div className="report-document-actions">
      {!empty && <button type="button" className="button text-button" disabled={saving} onClick={()=>setEditing(!editing)}>{editing ? <Check size={15}/> : <Pencil size={15}/>} {editing ? '完成编辑' : '编辑'}</button>}
      {dirty && <button type="button" className="button primary" disabled={saving} onClick={onSave}>{saving ? '正在保存…' : '保存编辑'}</button>}
@@ -112,9 +110,8 @@ export function ReportDocument({report,draft:edited,dirty,saving,canReplace,erro
      }}>使用生成稿</button>}
      <button type="button" className="button secondary" onClick={download}><ArrowDownToLine size={15}/> 导出 Markdown</button>
     </div>
-   </div>
    {error && <p className="feedback error" role="alert">{error}</p>}
-   {editing ? <input aria-label="报告标题" value={draft.title} readOnly={saving} onChange={event=>onDraftChange({...draft,title:event.target.value})}/> : <h2>{draft.title || report.title}</h2>}
+   {editing && <input aria-label="报告标题" value={draft.title} readOnly={saving} onChange={event=>onDraftChange({...draft,title:event.target.value})}/>}
    {editing ? <textarea aria-label="报告摘要" rows={2} value={draft.summary ?? ''} readOnly={saving} onChange={event=>onDraftChange({...draft,summary:event.target.value})}/> : draft.summary && <p className="report-lead">{draft.summary}</p>}
   </header>
   {empty ? <p className="report-document-empty">{emptyMessage}</p> : <div className="report-sections">

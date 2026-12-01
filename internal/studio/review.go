@@ -330,7 +330,7 @@ func (a *app) retryReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if id == "" {
-		http.Error(w, "请先在「本机设置」中选择自动工作回顾的默认算力提供商", http.StatusBadRequest)
+		http.Error(w, "请先在「本机设置」中选择自动工作回顾的默认供应商", http.StatusBadRequest)
 		return
 	}
 	a.ensureSessionIndex()

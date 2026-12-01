@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
  ArrowDown, ArrowLeft, Check, ChevronDown, ChevronRight, CirclePlus, Cpu, Database,
  Download, Eye, EyeOff, Link2, Plug, RefreshCw, Save, Search, Sparkles, Trash2, Upload, X,
 } from 'lucide-react';
+import { ReportFolder } from './report-folder';
 import { EagleMark } from './eagle';
 import { dateValue } from './date-range';
 import {
@@ -76,15 +77,14 @@ function ConnectionIcon({ id, size = 18 }: { id: string; size?: number }) {
  </span>;
 }
 
-export function SettingsWorkspace({ connections, api, onChange, demo, downloadBackup, onRestore }: {
- connections: Connections; api: API; onChange: () => Promise<void>; demo: boolean;
+export function SettingsWorkspace({ section, connections, api, onChange, demo, downloadBackup, onRestore }: {
+ section:'providers'|'system'; connections: Connections; api: API; onChange: () => Promise<void>; demo: boolean;
  downloadBackup: () => Promise<Blob>; onRestore: () => void;
 }) {
  const [reviewConnectionId, setReviewConnectionId] = useState<string | undefined>(demo ? '' : undefined);
  const [reviewMaxAgeDays, setReviewMaxAgeDays] = useState<number>(0);
  const [reviewLoadError, setReviewLoadError] = useState('');
  const [reviewWindowError, setReviewWindowError] = useState('');
- const [editing, setEditing] = useState(false);
 
  useEffect(() => {
   if (demo) return;
@@ -103,15 +103,14 @@ export function SettingsWorkspace({ connections, api, onChange, demo, downloadBa
  }, [api, demo]);
 
  return <div className="settings-stack">
-  <ModelSettings
+  {section==='providers' ? <ModelSettings
    connections={connections}
    api={api}
    onChange={onChange}
    demo={demo}
    reviewConnectionId={reviewConnectionId ?? ''}
-   onEditingChange={setEditing}
-  />
-  {!editing && <AutomaticReviewSettings
+  >
+  <AutomaticReviewSettings
    profiles={connections.profiles}
    api={api}
    demo={demo}
@@ -120,9 +119,12 @@ export function SettingsWorkspace({ connections, api, onChange, demo, downloadBa
    savedWindowError={reviewWindowError}
    loadError={reviewLoadError}
    onSavedChange={(id, days) => { setReviewConnectionId(id); setReviewMaxAgeDays(days); setReviewWindowError(''); }}
-  />}
-  {!editing && !demo && <DesktopStartupSettings api={api}/>}
-  {!editing && !demo && <WorkspaceBackup api={api} download={downloadBackup} onRestore={onRestore}/>}
+  />
+  </ModelSettings> : <div className="system-preferences">
+  <DesktopStartupSettings api={api}/>
+  {!demo && <ReportFolder api={api}/>}
+  {!demo && <WorkspaceBackup api={api} download={downloadBackup} onRestore={onRestore}/>}
+  </div>}
  </div>;
 }
 
@@ -211,7 +213,6 @@ function DesktopStartupSettings({ api }: { api: API }) {
   return () => controller.abort();
  }, [api]);
 
- if (state === 'unavailable' || (state === undefined && !error)) return null;
  const enabled = state === 'on' || state === 'blocked';
 
  async function toggle() {
@@ -230,19 +231,19 @@ function DesktopStartupSettings({ api }: { api: API }) {
  return <section className="settings-box desktop-startup">
   <div className="desktop-startup-row">
    <div>
-    <h2 id="desktop-startup-title">登录 Windows 时启动 Knooo</h2>
-    <p id="desktop-startup-description">登录后在系统托盘运行</p>
+    <h2 id="desktop-startup-title">开机自启动</h2>
+    <p id="desktop-startup-description">{state==='unavailable' ? 'Windows 安装版支持登录后自动在托盘运行。' : '登录 Windows 后，让 Knooo 在系统托盘运行。'}</p>
    </div>
-   {state !== undefined && <button
+   <button
     type="button"
     role="switch"
     aria-checked={enabled}
     aria-labelledby="desktop-startup-title"
     aria-describedby={state === 'blocked' ? 'desktop-startup-description desktop-startup-blocked' : 'desktop-startup-description'}
     className="provider-switch"
-    disabled={saving}
+    disabled={saving || state===undefined || state==='unavailable'}
     onClick={() => void toggle()}
-   />}
+   />
   </div>
   {state === 'blocked' && <p id="desktop-startup-blocked" role="status">Windows 已禁用此启动项，可在系统的「启动应用」设置中启用。</p>}
   {error && <p className="inline-error" role="alert">{error}</p>}
@@ -344,9 +345,9 @@ export function AutomaticReviewSettings({
  const displayError = error || windowError || loadError || '';
  const unavailableHint = selected && chosen
   ? chosen.disabled
-   ? '该提供商当前已停用，请先在上方启用或改选其他提供商。'
+   ? '该供应商当前已停用，请先在上方启用或改选其他供应商。'
    : (!chosen.ready || !chosen.model)
-    ? '请先在上方为该提供商补全默认模型 ID 和所需密钥。'
+    ? '请先在上方为该供应商补全默认模型 ID 和所需密钥。'
     : ''
   : '';
 
@@ -363,10 +364,10 @@ export function AutomaticReviewSettings({
   </div>
   <div className="auto-review-row">
    <label>
-    <span className="visually-hidden">默认算力提供商</span>
+    <span className="visually-hidden">默认供应商</span>
     <select value={selected} disabled={busy || saved === undefined} onChange={event => { setSelected(event.target.value); setStatus(''); }}>
      <option value="">关闭自动回顾</option>
-     {selected && !chosen && <option value={selected}>原提供商已删除</option>}
+     {selected && !chosen && <option value={selected}>原供应商已删除</option>}
      {selected && chosen?.disabled && <option value={selected}>{chosen.name}（已停用）</option>}
      {enabledProfiles.map(profile => <option key={profile.id} value={profile.id}>
       {profile.name} · {profile.model || '待设默认模型'}
@@ -438,7 +439,7 @@ function ModelCatalogList({ models, value, onSelect, disabled }: {
     {query && <button type="button" className="provider-clear-btn" aria-label="清空模型筛选" onClick={() => setQuery('')}><X size={12}/></button>}
    </div>}
   </div>
-  <div className="provider-catalog-list" role="listbox" aria-label="提供商模型目录">
+  <div className="provider-catalog-list" role="listbox" aria-label="供应商模型目录">
    {filtered.length > 0 ? filtered.slice(0, 120).map(item => {
     const active = item.id === value;
     const limits = [
@@ -475,7 +476,7 @@ function ProviderDirectory({
  onOpenImport,
  onClose,
  showClose,
- title = '添加提供商',
+ title = '添加供应商',
 }: {
  connections: Connections;
  discoveredCount: number;
@@ -516,13 +517,13 @@ function ProviderDirectory({
       ref={inputRef}
       value={query}
       onChange={e => setQuery(e.target.value)}
-      placeholder="查找提供商，或粘贴地址 / 密钥…"
-      aria-label="查找提供商，或粘贴 API 地址或密钥"
+      placeholder="查找供应商，或粘贴地址 / 密钥…"
+      aria-label="查找供应商，或粘贴 API 地址或密钥"
      />
      {query && <button type="button" className="provider-clear-btn" aria-label="清空搜索" onClick={() => setQuery('')}><X size={13}/></button>}
     </div>
     {customChoice && <button type="button" className="button secondary provider-tool-btn" onClick={() => onChoose(customChoice, quickAction?.apiKey)}>
-     <CirclePlus size={14}/>自定义提供商
+     <CirclePlus size={14}/>自定义供应商
     </button>}
     {onOpenImport && discoveredCount > 0 && <button type="button" className="button text-button" onClick={onOpenImport}>
      导入（{discoveredCount}）…
@@ -559,12 +560,12 @@ function ProviderDirectory({
       >
        <ConnectionIcon id={resolveIcon(choice.profile)} size={18}/>
        <span className="provider-dir-name">{choice.profile.name}</span>
-       {configured && <span className="provider-configured-dot" title="已启用同类提供商" aria-label="已配置"/>}
+       {configured && <span className="provider-configured-dot" title="已启用同类供应商" aria-label="已配置"/>}
       </button>;
      })}
     </div>
    </div>)}
-  </div> : <p className="provider-empty-inline">没有匹配的内置提供商，可直接点击「自定义提供商」接入任意兼容接口。</p>}
+  </div> : <p className="provider-empty-inline">没有匹配的内置供应商，可直接点击「自定义供应商」接入任意兼容接口。</p>}
  </section>;
 }
 
@@ -574,14 +575,14 @@ export function ModelSettings({
  onChange,
  demo,
  reviewConnectionId = '',
- onEditingChange,
+ children,
 }: {
  connections: Connections;
  api: API;
  onChange: () => Promise<void>;
  demo: boolean;
  reviewConnectionId?: string;
- onEditingChange?: (editing: boolean) => void;
+ children?: ReactNode;
 }) {
  const [draft, setDraft] = useState<Profile>();
  const [switchingTemplate, setSwitchingTemplate] = useState(false);
@@ -602,10 +603,6 @@ export function ModelSettings({
  const [scan, setScan] = useState(0);
 
  const savedProfiles = connections.profiles;
-
- useEffect(() => {
-  onEditingChange?.(!!draft);
- }, [draft, onEditingChange]);
 
  useEffect(() => {
   if (demo) return;
@@ -789,13 +786,13 @@ export function ModelSettings({
   const protocolOptions: APIProtocol[] = gateway ? ['chat', 'responses'] : ['chat', 'responses', 'anthropic', 'gemini'];
   const currentStatus = draft.id ? providerStatus(draft) : null;
 
-  return <section className="provider-shell" aria-label={draft.id ? `配置 ${draft.name}` : '新建算力提供商'}>
+  return <section className="provider-shell" aria-label={draft.id ? `配置 ${draft.name}` : '新建供应商'}>
    <div className="provider-breadcrumb">
     <button type="button" className="button secondary provider-back-btn" disabled={!!pending} onClick={() => closeEditor()}>
-     <ArrowLeft size={15}/>算力提供商
+     <ArrowLeft size={15}/>供应商
     </button>
     <span className="provider-breadcrumb-sep" aria-hidden="true">/</span>
-    <span className="provider-breadcrumb-current">{draft.id ? (draft.name || '编辑提供商') : `新建 · ${serviceName}`}</span>
+    <span className="provider-breadcrumb-current">{draft.id ? (draft.name || '编辑供应商') : `新建 · ${serviceName}`}</span>
     <div className="provider-breadcrumb-actions">
      {currentStatus && <span className="provider-status" data-status={currentStatus.kind}>
       <span className="provider-status-dot" aria-hidden="true"/>
@@ -845,7 +842,7 @@ export function ModelSettings({
         type="button"
         role="switch"
         aria-checked={!draft.disabled}
-        aria-label={draft.disabled ? '启用提供商' : '停用提供商'}
+        aria-label={draft.disabled ? '启用供应商' : '停用供应商'}
         className="provider-switch"
         onClick={() => { setDraft({ ...draft, disabled: !draft.disabled }); clearFeedback(); }}
        />
@@ -855,7 +852,7 @@ export function ModelSettings({
      <div className="provider-form-section">
       <h3>基础连接</h3>
       <div className="connection-fields">
-       <label>提供商名称
+       <label>供应商名称
         <input autoFocus required maxLength={60} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })}/>
        </label>
        <label>API 地址
@@ -899,7 +896,7 @@ export function ModelSettings({
          type={showKey ? 'text' : 'password'}
          autoComplete="off"
          maxLength={4096}
-         placeholder={draft.hasKey ? '已保存，留空将沿用现有密钥' : gateway ? '本机网关未开启鉴权时可留空' : '输入服务商提供的 API 密钥'}
+         placeholder={draft.hasKey ? '已保存，留空将沿用现有密钥' : gateway ? '本机网关未开启鉴权时可留空' : '输入供应商提供的 API 密钥'}
          value={key}
          disabled={clearKey}
          onChange={e => { setKey(e.target.value); setModels([]); clearFeedback(); }}
@@ -986,7 +983,7 @@ export function ModelSettings({
       返回列表
      </button>
      {draft.id && <button type="button" className="button text-button delete-connection" disabled={!!pending} onClick={() => confirmDelete ? void remove() : setConfirmDelete(true)}>
-      {pending === 'remove' ? <EagleMark flying/> : <Trash2 size={15}/>} {pending === 'remove' ? '正在移除…' : confirmDelete ? '再次点击确认移除' : '移除提供商'}
+      {pending === 'remove' ? <EagleMark flying/> : <Trash2 size={15}/>} {pending === 'remove' ? '正在移除…' : confirmDelete ? '再次点击确认移除' : '移除供应商'}
      </button>}
     </div>
    </form>}
@@ -999,7 +996,7 @@ export function ModelSettings({
  return <section className="provider-shell" aria-labelledby="providers-heading">
   <header className="provider-section-head">
    <div>
-    <h2 id="providers-heading">算力提供商</h2>
+    <h1 id="providers-heading">供应商</h1>
     <p>接入本机网关、官方模型厂商或中转站，按需启用或停用，供提炼、回顾与工作报告调用。</p>
    </div>
    <div className="provider-section-stats">
@@ -1012,12 +1009,12 @@ export function ModelSettings({
      disabled={!!pending || !connections.presets.length}
      onClick={() => { setShowDirectory(v => !v); setShowImport(false); clearFeedback(); }}
     >
-     <CirclePlus size={15}/>添加提供商
+     <CirclePlus size={15}/>添加供应商
     </button>
    </div>
   </header>
 
-  {demo && <p className="inline-note">演示工作区可预览算力提供商配置；在正式工作区可保存加密密钥并实际调用模型。</p>}
+  {demo && <p className="inline-note">演示工作区可预览供应商配置；在正式工作区可保存加密密钥并实际调用模型。</p>}
 
   {savedProfiles.length > 0 && <div className="provider-toolbar">
    <div className="provider-search">
@@ -1025,14 +1022,14 @@ export function ModelSettings({
     <input
      value={rosterQuery}
      onChange={e => setRosterQuery(e.target.value)}
-     placeholder="查找提供商、域名或默认模型…"
-     aria-label="查找已保存的算力提供商"
+     placeholder="查找供应商、域名或默认模型…"
+     aria-label="查找已保存的供应商"
     />
     {rosterQuery && <button type="button" className="provider-clear-btn" aria-label="清空查找" onClick={() => setRosterQuery('')}><X size={13}/></button>}
    </div>
   </div>}
 
-  {visibleActive.length > 0 ? <div className="provider-roster" role="list" aria-label="已启用的算力提供商">
+  {visibleActive.length > 0 ? <div className="provider-roster" role="list" aria-label="已启用的供应商">
    {visibleActive.map(profile => {
     const state = providerStatus(profile);
     const isDefaultReview = reviewConnectionId !== '' && reviewConnectionId === profile.id;
@@ -1080,22 +1077,22 @@ export function ModelSettings({
     </div>;
    })}
   </div> : savedProfiles.length > 0 && rosterQuery && visibleDisabled.length === 0 ? <div className="empty provider-empty-card">
-   <h3>没有匹配的提供商</h3>
+   <h3>没有匹配的供应商</h3>
    <p>试试更换关键词，或清空查找条件。</p>
    <button type="button" className="button secondary" onClick={() => setRosterQuery('')}>清空查找</button>
   </div> : savedProfiles.length === 0 ? <div className="empty provider-empty-card">
    <span className="empty-icon"><Cpu size={20}/></span>
-   <h3>尚未接入算力提供商</h3>
+   <h3>尚未接入供应商</h3>
    <p>从下方选择本机网关（如 Magpie、Ollama）或云端模型厂商，也可以直接粘贴地址与密钥快速配置。</p>
   </div> : null}
 
   {visibleDisabled.length > 0 && <div className="provider-disabled-group">
    <button type="button" className="provider-disabled-toggle" aria-expanded={showDisabled || !!rosterQuery} onClick={() => setShowDisabled(v => !v)}>
     {showDisabled || rosterQuery ? <ChevronDown size={15}/> : <ChevronRight size={15}/>}
-    <span>已停用的提供商</span>
+    <span>已停用的供应商</span>
     <span className="provider-disabled-count">{visibleDisabled.length}</span>
    </button>
-   {(showDisabled || !!rosterQuery) && <div className="provider-roster is-disabled" role="list" aria-label="已停用的算力提供商">
+   {(showDisabled || !!rosterQuery) && <div className="provider-roster is-disabled" role="list" aria-label="已停用的供应商">
     {visibleDisabled.map(profile => <div key={profile.id} className="provider-row" role="listitem">
      <button type="button" className="provider-row-main" disabled={!!pending} onClick={() => openEditor(profile)}>
       <ConnectionIcon id={resolveIcon(profile)} size={19}/>
@@ -1142,7 +1139,7 @@ export function ModelSettings({
     disabled={!!pending || !connections.presets.length}
     onClick={() => { setShowDirectory(v => !v); setShowImport(false); }}
    >
-    <CirclePlus size={15}/>{directoryOpen && savedProfiles.length > 0 ? '收起提供商目录' : '添加提供商'}
+    <CirclePlus size={15}/>{directoryOpen && savedProfiles.length > 0 ? '收起供应商目录' : '添加供应商'}
    </button>
 
    {!demo && <div className="provider-footer-right">
@@ -1200,6 +1197,7 @@ export function ModelSettings({
    </ul> : <p className="provider-empty-inline">当前没有未导入的本机配置。</p>}
   </section>}
 
+  {children}
   {directoryOpen && <ProviderDirectory
    connections={connections}
    discoveredCount={demo ? 0 : discoveredItems.length}
@@ -1230,7 +1228,7 @@ export function ModelPicker({ profiles, profileId, model, onSelect, onModel, api
  }
 
  return <div className="reader-model">
-  <div className="reader-model-heading"><Cpu size={15}/><strong>处理模型</strong><button className="button text-button" onClick={onSettings}>管理提供商</button></div>
+  <div className="reader-model-heading"><Cpu size={15}/><strong>处理模型</strong><button className="button text-button" onClick={onSettings}>管理供应商</button></div>
   <label className="reader-model-field">
    <span className="visually-hidden">处理供应商</span>
    {profile && <ConnectionIcon id={resolveIcon(profile)} size={16}/>}
@@ -1248,6 +1246,6 @@ export function ModelPicker({ profiles, profileId, model, onSelect, onModel, api
   {error && <p className="inline-error" role="alert">{error}</p>}
   {profile && models.length > 0 && <Catalog models={models} value={model} onSelect={onModel} label="选择目录中的模型" disabled={disabled}/>}
   {profile && reasoningBadgeLabel(profile.reasoningEffort) && <small className="muted">{reasoningBadgeLabel(profile.reasoningEffort)}</small>}
-  {!demo && !profileId && selectable.length === 0 && <p className="muted"><Database size={13}/>添加算力提供商后，可用它提炼当前会话。</p>}
+  {!demo && !profileId && selectable.length === 0 && <p className="muted"><Database size={13}/>添加供应商后，可用它提炼当前会话。</p>}
  </div>;
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -54,8 +55,10 @@ func TestLocalGatewayCatalogAndBudget(t *testing.T) {
 			t.Error("gateway must receive the Knooo user agent")
 		}
 		switch r.Method + " " + r.URL.Path {
+		case "GET /api/hello":
+			fmt.Fprint(w, `{"name":"magpie"}`)
 		case "GET /v1/models":
-			fmt.Fprintf(w, `{"data":[{"id":"vendor/model","owned_by":"vendor","context_window":4096,"max_output_tokens":%d}]}`, outputLimit.Load())
+			fmt.Fprintf(w, `{"data":[{"id":"vendor/model","owned_by":"vendor","context_window":4096,"max_output_tokens":%d},{"id":"served/model","pricing":{"prompt":"0.000002","completion":"0.000008","input_cache_read":"0.000001"}}]}`, outputLimit.Load())
 		case "POST /v1/chat/completions":
 			sent.Add(1)
 			var body struct {
@@ -66,7 +69,7 @@ func TestLocalGatewayCatalogAndBudget(t *testing.T) {
 				t.Errorf("unexpected gateway request: %+v (%v)", body, err)
 			}
 			topics := fmt.Sprintf(`{"topics":[{"title":"网关主题","status":"observed","evidence":[%q]}]}`, session.Messages[0].ID)
-			fmt.Fprintf(w, `{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, topics)
+			fmt.Fprintf(w, `{"model":"served/model","usage":{"prompt_tokens":75,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":25}},"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, topics)
 		default:
 			t.Errorf("unexpected route: %s %s", r.Method, r.URL)
 			w.WriteHeader(404)
@@ -128,6 +131,17 @@ func TestLocalGatewayCatalogAndBudget(t *testing.T) {
 	topics := post("/api/distill", body, 200)
 	if !strings.Contains(string(topics), "网关主题") || sent.Load() != 1 {
 		t.Fatalf("unexpected result: %s", topics)
+	}
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/api/usage?days=1", nil))
+	var usage struct{ Rows []usageRow }
+	if err := json.Unmarshal(w.Body.Bytes(), &usage); err != nil || len(usage.Rows) != 1 {
+		t.Fatalf("unexpected ledger: %s (%v)", w.Body, err)
+	}
+	row := usage.Rows[0]
+	if row.Model != "served/model" || row.Requests != 1 || row.Total != 85 ||
+		row.CacheRead != 25 || row.EstimatedCount != 1 || math.Abs(row.Estimated-0.000205) > 1e-12 || row.ReportedCount != 0 {
+		t.Fatalf("expected just the confirmed generation at the served model's catalog price: %+v", row)
 	}
 }
 

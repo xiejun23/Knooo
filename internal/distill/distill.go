@@ -18,6 +18,8 @@ type Input struct {
 }
 
 type Config struct {
+	MagpiePrices    *MagpiePrices `json:"-"`
+	OnUsage         func(Usage)   `json:"-"`
 	Provider        string
 	Model           string
 	APIKey          string

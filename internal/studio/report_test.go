@@ -235,9 +235,9 @@ func TestReportCombinesOnlyStronglyAssociatedWork(t *testing.T) {
 		fact("检查 C++ 编译", "verified", "未识别项目的结论"),
 	}}
 	facts := prepareReportFacts([]reportFactGroup{first, second, unknown}, false)
-	if facts[0].model.Work == 0 || facts[0].model.Work != facts[3].model.Work ||
-		facts[0].model.Work == facts[1].model.Work || facts[0].model.Work == facts[5].model.Work || facts[0].model.Work == facts[6].model.Work ||
-		facts[2].model.Work != 0 || facts[4].model.Work != 0 || facts[7].model.Work != 0 {
+	if facts[0].Model.Work == 0 || facts[0].Model.Work != facts[3].Model.Work ||
+		facts[0].Model.Work == facts[1].Model.Work || facts[0].Model.Work == facts[5].Model.Work || facts[0].Model.Work == facts[6].Model.Work ||
+		facts[2].Model.Work != 0 || facts[4].Model.Work != 0 || facts[7].Model.Work != 0 {
 		t.Fatalf("project and original problem must match to associate work: %+v", facts)
 	}
 	local, _ := reportSections(facts, nil, 15)
