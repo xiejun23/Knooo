@@ -114,7 +114,21 @@ func requestText(ctx context.Context, config Config, instruction, input string, 
 	if err != nil {
 		return "", errors.New("distill: could not encode model request")
 	}
-	data, err := request(ctx, http.MethodPost, endpoint, headers, bytes.NewReader(body), transport)
+	var observe func([]byte)
+	if config.OnUsage != nil {
+		observe = func(data []byte) {
+			if len(data) == 0 {
+				return
+			}
+			usage := responseUsage(provider, base, model, data)
+			if !usage.Known && !usage.TotalKnown && usage.ReportedUSD == nil {
+				return
+			}
+			usage.CatalogUSD = config.MagpiePrices.responseEstimate(model, usage)
+			config.OnUsage(usage)
+		}
+	}
+	data, err := request(ctx, http.MethodPost, endpoint, headers, bytes.NewReader(body), transport, observe)
 	if err != nil {
 		return "", err
 	}
@@ -214,7 +228,7 @@ func connection(config Config) (provider, base string, headers http.Header, err 
 	return provider, base, headers, nil
 }
 
-func request(ctx context.Context, method, endpoint string, headers http.Header, body io.Reader, transport http.RoundTripper) ([]byte, error) {
+func request(ctx context.Context, method, endpoint string, headers http.Header, body io.Reader, transport http.RoundTripper, observe func([]byte)) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
 		return nil, errors.New("无法创建模型请求，请检查 API 地址")
@@ -227,12 +241,22 @@ func request(ctx context.Context, method, endpoint string, headers http.Header, 
 			return http.ErrUseLastResponse
 		},
 	}
+	if ctx.Err() != nil {
+		return nil, requestError(ctx, ctx.Err(), "")
+	}
+	var usageBody []byte
+	if observe != nil {
+		defer func() { observe(usageBody) }()
+	}
 	response, err := client.Do(req)
 	if err != nil {
 		return nil, requestError(ctx, err, "模型请求未能完成，请检查网络和 API 地址")
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		if observe != nil {
+			usageBody, _ = readModelResponse(ctx, response)
+		}
 		switch response.StatusCode {
 		case 401:
 			return nil, errors.New("服务商拒绝认证（HTTP 401），请检查 API 密钥")
@@ -254,6 +278,11 @@ func request(ctx context.Context, method, endpoint string, headers http.Header, 
 		}
 		return nil, fmt.Errorf("服务商请求失败（HTTP %d）", response.StatusCode)
 	}
+	usageBody, err = readModelResponse(ctx, response)
+	return usageBody, err
+}
+
+func readModelResponse(ctx context.Context, response *http.Response) ([]byte, error) {
 	if response.ContentLength > maxResponseBytes {
 		return nil, errors.New("服务商响应体超过大小上限")
 	}

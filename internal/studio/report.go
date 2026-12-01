@@ -1,6 +1,8 @@
 package studio
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -122,7 +124,15 @@ var reportLayouts = map[string]reportLayout{
 	"monthly": {"月报", "优先提炼有证据的里程碑、可复用经验和后续重点。", 8},
 }
 
+func reportPeriodKind(kind string, from, to time.Time) string {
+	if kind == "custom" && from.Format(time.DateOnly) == to.Add(-time.Nanosecond).Format(time.DateOnly) {
+		return "daily"
+	}
+	return kind
+}
+
 func reportLayoutFor(kind string, from, to time.Time) (reportLayout, bool) {
+	kind = reportPeriodKind(kind, from, to)
 	if kind != "custom" {
 		layout, ok := reportLayouts[kind]
 		return layout, ok
@@ -141,9 +151,11 @@ func reportLayoutFor(kind string, from, to time.Time) (reportLayout, bool) {
 
 func (a *app) report(w http.ResponseWriter, r *http.Request) {
 	var connectionID string
+	var resume bool
 	if r.Method == http.MethodPost {
 		var body *struct {
 			ConnectionID *string `json:"connectionId"`
+			Resume       bool    `json:"resume"`
 		}
 		if !decode(w, r, &body) {
 			return
@@ -153,6 +165,7 @@ func (a *app) report(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		connectionID = strings.TrimSpace(*body.ConnectionID)
+		resume = body.Resume
 	}
 	query := r.URL.Query()
 	from, to, err := reviewWindow(query)
@@ -165,71 +178,28 @@ func (a *app) report(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无效的报告类型", http.StatusBadRequest)
 		return
 	}
-	a.ensureSessionIndex()
-	archived, err := a.archivedSessions(r.Context())
+	scope := reportDocumentScope(query, from, to)
+	var point reportCheckpoint
+	var attempt string
+	if resume {
+		point, attempt, err = a.loadReportCheckpoint(r.Context(), scope)
+		connectionID = point.Connection
+	} else {
+		point, err = a.collectReport(r, from, to, layout, connectionID != "" && !a.demo)
+		point.Connection = connectionID
+		if err == nil && r.Method == http.MethodPost && connectionID != "" && !a.demo && len(point.Facts) > 0 {
+			attempt, err = a.checkpointReport(r.Context(), scope, point)
+		}
+	}
 	if err != nil {
-		http.Error(w, "无法读取会话归档", http.StatusInternalServerError)
+		if resume && errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "此报告已没有待恢复的断点，请刷新后查看", http.StatusConflict)
+		} else {
+			http.Error(w, "无法读取工作回顾或报告断点，请检查报告目录后重试", http.StatusInternalServerError)
+		}
 		return
 	}
-	items, revisions := a.reviewSnapshot()
-	var scoped []sessions.Session
-	var scopedIDs []string
-	for _, item := range items {
-		if archived[item.ID] || !inReviewScope(item, query) || !slices.ContainsFunc(item.Messages, func(message sessions.Message) bool {
-			return inReviewWindow(message.Timestamp, from, to)
-		}) {
-			continue
-		}
-		scoped = append(scoped, item)
-		scopedIDs = append(scopedIDs, item.ID)
-	}
-	cached, err := a.readReviewsFor(r.Context(), scopedIDs)
-	if err != nil {
-		http.Error(w, "无法读取工作回顾", http.StatusInternalServerError)
-		return
-	}
-	result := workReport{Title: "工作" + layout.name, Mode: "local", Sections: []reportSection{}, Coverage: reportCoverage{Active: len(scoped)}}
-	var groups []reportFactGroup
-	for _, item := range scoped {
-		checkpoint, valid := cached[item.ID].verified(item.Messages, revisions[item.ID])
-		if !valid {
-			continue
-		}
-		if checkpoint.Consumed == len(item.Messages) {
-			result.Coverage.Ready++
-		}
-		roles := make(map[string]string, checkpoint.Consumed)
-		during := make(map[string]int)
-		for index, message := range item.Messages[:checkpoint.Consumed] {
-			roles[message.ID] = message.Role
-			if inReviewWindow(message.Timestamp, from, to) {
-				during[message.ID] = index
-			}
-		}
-		versions := make(map[string]string)
-		group := reportFactGroup{session: item, project: [3]string{item.Platform, item.WSL, projectPath(item)}}
-		for _, topic := range checkpoint.Topics {
-			entry, found := reportTopic(topic, roles, during)
-			if !found || reportNoise(entry) {
-				continue
-			}
-			fact := reportFact{topic: entry, sources: make([]reportSource, 0, len(entry.Evidence))}
-			for _, id := range entry.Evidence {
-				version, exists := versions[id]
-				if !exists {
-					version = messageEvidenceVersion(item.Messages[during[id]])
-					versions[id] = version
-				}
-				fact.sources = append(fact.sources, reportSource{item.ID, id, item.Project, version})
-			}
-			group.facts = append(group.facts, fact)
-			result.Coverage.Topics++
-		}
-		if len(group.facts) > 0 {
-			groups = append(groups, group)
-		}
-	}
-	facts := prepareReportFacts(groups, connectionID != "" && !a.demo)
+	result, facts := point.Report, point.Facts
 	var synthesis distill.ReportSynthesis
 	if connectionID != "" {
 		ctx := r.Context()
@@ -243,7 +213,7 @@ func (a *app) report(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				input := make([]distill.ReportFact, len(facts))
 				for i, fact := range facts {
-					input[i] = fact.model
+					input[i] = fact.Model
 				}
 				synthesis, err = distill.SynthesizeReport(ctx, config, selectedModel(ctx, config), layout.focus, layout.limit, input)
 				if err == nil {
@@ -267,17 +237,85 @@ func (a *app) report(w http.ResponseWriter, r *http.Request) {
 	}
 	result.Markdown = renderWorkReport(result, from, to)
 	if r.Method == http.MethodPost {
-		if err := a.storeGeneratedReport(r.Context(), reportDocumentScope(query, from, to), result); err != nil {
-			http.Error(w, "无法保存生成的报告", http.StatusInternalServerError)
+		if err := a.finishReport(r.Context(), scope, result, attempt, attempt != "" && result.Mode == "local"); err != nil {
+			http.Error(w, "无法保存生成的报告，请检查本机保存位置后重试", http.StatusInternalServerError)
 			return
 		}
 	}
 	jsonReply(w, result)
 }
 
-func reportTopic(topic distill.Topic, roles map[string]string, during map[string]int) (distill.Topic, bool) {
+func (a *app) collectReport(r *http.Request, from, to time.Time, layout reportLayout, forModel bool) (reportCheckpoint, error) {
+	query := r.URL.Query()
+	a.ensureSessionIndex()
+	archived, err := a.archivedSessions(r.Context())
+	if err != nil {
+		return reportCheckpoint{}, err
+	}
+	items, revisions := a.reviewSnapshot()
+	var scoped []sessions.Session
+	var scopedIDs []string
+	for _, item := range items {
+		if archived[item.ID] || !inReviewScope(item, query) || !slices.ContainsFunc(item.Messages, func(message sessions.Message) bool {
+			return inReviewWindow(message.Timestamp, from, to)
+		}) {
+			continue
+		}
+		scoped = append(scoped, item)
+		scopedIDs = append(scopedIDs, item.ID)
+	}
+	cached, err := a.readReviewsFor(r.Context(), scopedIDs)
+	if err != nil {
+		return reportCheckpoint{}, err
+	}
+	result := workReport{Title: "工作" + layout.name, Mode: "local", Sections: []reportSection{}, Coverage: reportCoverage{Active: len(scoped)}}
+	var groups []reportFactGroup
+	for _, item := range scoped {
+		checkpoint, valid := cached[item.ID].verified(item.Messages, revisions[item.ID])
+		if !valid {
+			continue
+		}
+		if checkpoint.Consumed == len(item.Messages) {
+			result.Coverage.Ready++
+		}
+		sources := make(map[string]*sessions.Message, checkpoint.Consumed)
+		during := make(map[string]int)
+		for index, message := range item.Messages[:checkpoint.Consumed] {
+			sources[message.ID] = &item.Messages[index]
+			if inReviewWindow(message.Timestamp, from, to) {
+				during[message.ID] = index
+			}
+		}
+		versions := make(map[string]string)
+		group := reportFactGroup{session: item, project: [3]string{item.Platform, item.WSL, projectPath(item)}}
+		for _, topic := range checkpoint.Topics {
+			entry, found := reportTopic(topic, sources, during)
+			if !found || reportNoise(entry) {
+				continue
+			}
+			fact := reportFact{topic: entry, sources: make([]reportSource, 0, len(entry.Evidence))}
+			for _, id := range entry.Evidence {
+				version, exists := versions[id]
+				if !exists {
+					version = messageEvidenceVersion(item.Messages[during[id]])
+					versions[id] = version
+				}
+				fact.sources = append(fact.sources, reportSource{item.ID, id, item.Project, version})
+			}
+			group.facts = append(group.facts, fact)
+			result.Coverage.Topics++
+		}
+		if len(group.facts) > 0 {
+			groups = append(groups, group)
+		}
+	}
+	facts := prepareReportFacts(groups, forModel)
+	return reportCheckpoint{Report: result, Facts: facts}, nil
+}
+
+func reportTopic(topic distill.Topic, sources map[string]*sessions.Message, during map[string]int) (distill.Topic, bool) {
 	if len(topic.ReviewHistory) == 0 {
-		return reportContribution(topic, roles, during, false)
+		return reportContribution(topic, sources, during, false)
 	}
 	var entry distill.Topic
 	found := false
@@ -285,7 +323,7 @@ func reportTopic(topic distill.Topic, roles map[string]string, during map[string
 		part, include := reportContribution(distill.Topic{
 			Title: topic.Problem, Problem: topic.Problem, Approach: change.Approach,
 			Outcome: change.Outcome, Status: change.Status, Evidence: change.Evidence,
-		}, roles, during, index > 0)
+		}, sources, during, index > 0)
 		if !include {
 			continue
 		}
@@ -303,15 +341,21 @@ func reportTopic(topic distill.Topic, roles map[string]string, during map[string
 	return entry, found
 }
 
-func reportContribution(topic distill.Topic, roles map[string]string, during map[string]int, continuation bool) (distill.Topic, bool) {
+func reportContribution(topic distill.Topic, sources map[string]*sessions.Message, during map[string]int, continuation bool) (distill.Topic, bool) {
 	var questions, answers []string
-	answerOutside := false
+	answerOutside, userOutcome := false, false
+	quote := topic.UserFeedbackQuote()
 	for _, id := range topic.Evidence {
 		_, inWindow := during[id]
-		switch roles[id] {
+		source := sources[id]
+		if source == nil {
+			continue
+		}
+		switch source.Role {
 		case "user":
 			if inWindow {
 				questions = append(questions, id)
+				userOutcome = userOutcome || distill.SupportsUserFeedback(source.Text, quote)
 			}
 		case "assistant":
 			if inWindow {
@@ -319,6 +363,19 @@ func reportContribution(topic distill.Topic, roles map[string]string, during map
 			} else {
 				answerOutside = true
 			}
+		}
+	}
+	if userOutcome {
+		if len(answers) == 0 || answerOutside {
+			topic.Approach = ""
+		}
+		topic.Evidence = append(questions, answers...)
+		return topic, true
+	}
+	if quote != "" {
+		topic.Outcome, topic.Status = "", ""
+		if len(answers) > 0 && topic.Approach != "" {
+			topic.Status = "observed"
 		}
 	}
 	if len(answers) > 0 && !answerOutside && (topic.Approach != "" || topic.Outcome != "" || topic.Status == "open") {
@@ -351,8 +408,8 @@ func reportLine(text string) string {
 var reportPrivateText = regexp.MustCompile(`(?i)(?:[a-z]:[\/]|\\|(?:\.\.?|~)?/)[\pL\pN_@.+=%$~:/\\-]+|[\pL\pN_@.-]+(?:[\/][\pL\pN_@.+-]+)+|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b`)
 
 type reportEntry struct {
-	local   reportItem
-	model   distill.ReportFact
+	Local   reportItem         `json:"local"`
+	Model   distill.ReportFact `json:"model"`
 	project int
 }
 
@@ -394,7 +451,7 @@ func prepareReportFacts(groups []reportFactGroup, forModel bool) []reportEntry {
 		}
 		for _, fact := range group.facts {
 			topic := fact.topic
-			entry := reportEntry{local: localReportItem(topic, fact.sources), project: index}
+			entry := reportEntry{Local: localReportItem(topic, fact.sources), project: index}
 			var workID int
 			if key := (workKey{project, reportLine(topic.Problem)}); known && topic.Status != "" && key.problem != "" {
 				workID = work[key]
@@ -404,18 +461,18 @@ func prepareReportFacts(groups []reportFactGroup, forModel bool) []reportEntry {
 				}
 				key := duplicateKey{workID, topic.Title, topic.Problem, topic.Approach, topic.Outcome, topic.Status}
 				if previous, exists := dedup[key]; exists {
-					old := &entries[previous].local
+					old := &entries[previous].Local
 					old.Sources = mergeReportSources(old.Sources, fact.sources)
 					continue
 				}
 				dedup[key] = len(entries)
 			}
 
-			entry.model = distill.ReportFact{Status: topic.Status, Type: reportTypeFor(topic), Work: workID}
+			entry.Model = distill.ReportFact{Status: topic.Status, Type: reportTypeFor(topic), Work: workID}
 			if forModel {
-				fillReportModelFact(&entry.model, group.session, fact, projectNames)
+				fillReportModelFact(&entry.Model, group.session, fact, projectNames)
 				if known {
-					entry.model.Project = fmt.Sprintf("P%d", index+1)
+					entry.Model.Project = fmt.Sprintf("P%d", index+1)
 				}
 			}
 			entries = append(entries, entry)
@@ -423,7 +480,7 @@ func prepareReportFacts(groups []reportFactGroup, forModel bool) []reportEntry {
 	}
 	for _, entry := range entries {
 		bucket := &buckets[entry.project]
-		if primaryReportStatus(entry.model.Status) {
+		if primaryReportStatus(entry.Model.Status) {
 			bucket.core = append(bucket.core, entry)
 		} else {
 			bucket.other = append(bucket.other, entry)
@@ -574,15 +631,15 @@ func reportSections(facts []reportEntry, items []distill.ReportItem, limit int) 
 			index := source - 1
 			fact := facts[index]
 			included[index] = true
-			row.core = row.core || primaryReportStatus(fact.model.Status)
-			row.item.Sources = mergeReportSources(row.item.Sources, fact.local.Sources)
-			if !slices.Contains(statuses, fact.local.Status) {
-				statuses = append(statuses, fact.local.Status)
+			row.core = row.core || primaryReportStatus(fact.Model.Status)
+			row.item.Sources = mergeReportSources(row.item.Sources, fact.Local.Sources)
+			if !slices.Contains(statuses, fact.Local.Status) {
+				statuses = append(statuses, fact.Local.Status)
 			}
-			if fact.model.Status == "open" {
-				pending := fact.local.Text
+			if fact.Model.Status == "open" {
+				pending := fact.Local.Text
 				if pending == "" {
-					pending = fact.local.Title
+					pending = fact.Local.Title
 				}
 				if !strings.Contains(row.item.Text, pending) {
 					row.item.Text += " 待跟进：" + pending
@@ -600,28 +657,28 @@ func reportSections(facts []reportEntry, items []distill.ReportItem, limit int) 
 			continue
 		}
 		supplemented++
-		kind, work := fact.model.Type, fact.model.Work
+		kind, work := fact.Model.Type, fact.Model.Work
 		if previous, exists := localWork[work]; exists {
 			row := &rows[previous]
 			if !merged[work] {
 				row.item.Text = reportStatusDetail(row.item)
 				merged[work] = true
 			}
-			row.item.Text += " / " + reportStatusDetail(fact.local)
-			if !slices.Contains(strings.Split(row.item.Status, "、"), fact.local.Status) {
-				row.item.Status += "、" + fact.local.Status
+			row.item.Text += " / " + reportStatusDetail(fact.Local)
+			if !slices.Contains(strings.Split(row.item.Status, "、"), fact.Local.Status) {
+				row.item.Status += "、" + fact.Local.Status
 			}
 			if row.kind == distill.ReportOther {
 				row.kind = kind
 			}
-			row.core = row.core || primaryReportStatus(fact.model.Status)
-			row.item.Sources = mergeReportSources(row.item.Sources, fact.local.Sources)
+			row.core = row.core || primaryReportStatus(fact.Model.Status)
+			row.item.Sources = mergeReportSources(row.item.Sources, fact.Local.Sources)
 			continue
 		}
 		if work != 0 {
 			localWork[work] = len(rows)
 		}
-		rows = append(rows, typedRow{kind, primaryReportStatus(fact.model.Status), fact.local})
+		rows = append(rows, typedRow{kind, primaryReportStatus(fact.Model.Status), fact.Local})
 	}
 	main, supplemental := make(map[distill.ReportType][]reportItem), make(map[distill.ReportType][]reportItem)
 	for _, core := range []bool{true, false} {

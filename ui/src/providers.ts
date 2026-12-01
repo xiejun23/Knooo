@@ -310,7 +310,7 @@ export function analyzeQuickInput(raw: string, connections: Connections): QuickI
   if (!compatible) return null;
   return {
    kind: 'url',
-   label: `用此地址新建自定义提供商（${deriveHostName(parsed)}）`,
+   label: `用此地址新建自定义供应商（${deriveHostName(parsed)}）`,
    detail: keyToken ? `${displayEndpoint(urlMatch[0])} · 已自动带入密钥` : displayEndpoint(urlMatch[0]),
    profile: {
     ...emptyProfile(compatible),
@@ -324,7 +324,7 @@ export function analyzeQuickInput(raw: string, connections: Connections): QuickI
 
  if (keyToken) {
   let presetId = 'compatible';
-  let label = '识别到 API 密钥，新建自定义提供商';
+  let label = '识别到 API 密钥，新建自定义供应商';
   if (keyToken.startsWith('sk-ant-')) {
    presetId = 'anthropic';
    label = '识别到 Anthropic 密钥，立即配置 Anthropic';
@@ -343,7 +343,7 @@ export function analyzeQuickInput(raw: string, connections: Connections): QuickI
   return {
    kind: 'key',
    label,
-   detail: '已提取密钥，或直接点击下方任意提供商带入此密钥',
+   detail: '已提取密钥，或直接点击下方任意供应商带入此密钥',
    profile: emptyProfile(preset.id === 'compatible' ? { ...preset, name: '自定义中转站' } : preset),
    apiKey: keyToken,
   };

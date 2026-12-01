@@ -3,10 +3,12 @@ package studio
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -381,10 +383,10 @@ func (a *app) saveModelConnection(profile modelConnection, apiKey string, clearK
 		if onlyToggle {
 			if profile.Disabled {
 				action = "停用模型连接"
-				extra = "操作：已停用该算力提供商"
+				extra = "操作：已停用该供应商"
 			} else {
 				action = "启用模型连接"
-				extra = "操作：已重新启用该算力提供商"
+				extra = "操作：已重新启用该供应商"
 			}
 		}
 		a.recordEvent(platformEvent{
@@ -414,7 +416,7 @@ func (a *app) connectionConfig(id string) (distill.Config, error) {
 	}
 	profile = profile.normalize()
 	if profile.Disabled {
-		return distill.Config{}, errors.New("该算力提供商已停用，请先在「本机设置」中启用")
+		return distill.Config{}, errors.New("该供应商已停用，请先在「本机设置」中启用")
 	}
 	config, err := profile.validatedConfig("")
 	if err != nil {
@@ -424,7 +426,39 @@ func (a *app) connectionConfig(id string) (distill.Config, error) {
 	if key == "" && profile.Preset != "gateway" {
 		return distill.Config{}, errors.New("请在模型连接中填入 API 密钥")
 	}
-	return profile.validatedConfig(key)
+	config, err = profile.validatedConfig(key)
+	if err != nil {
+		return distill.Config{}, err
+	}
+	a.meterConnection(profile, &config)
+	return config, nil
+}
+
+func usageConnectionID(profile modelConnection, config distill.Config) string {
+	return fmt.Sprintf("%x", sha256.Sum256(modelKeyBinding(profile, config)))
+}
+
+func (a *app) meterConnection(profile modelConnection, config *distill.Config) {
+	if config.IsGateway() {
+		config.MagpiePrices = &distill.MagpiePrices{}
+	}
+	// Changing a connection's endpoint must not apply the old relay's rate to the new one.
+	id := usageConnectionID(profile, *config)
+	if market := pricingMarket(config.BaseURL); market != "" {
+		if err := a.rememberUsageMarket(id, market); err != nil {
+			log.Print("Knooo 无法保存模型计价地区")
+		}
+	}
+	name := strings.TrimSpace(profile.Name)
+	if name == "" {
+		name = modelPresetLabel(profile.Preset)
+	}
+	if profile.ID == "" {
+		name += "（未保存连接）"
+	}
+	config.OnUsage = func(usage distill.Usage) {
+		a.recordUsage(id, name, usage)
+	}
 }
 
 func selectedModel(ctx context.Context, config distill.Config) distill.Model {
@@ -467,7 +501,7 @@ func (a *app) providerModels(w http.ResponseWriter, r *http.Request) {
 		config, err = a.connectionConfig(body.ID)
 	case body.ID != "" && !connectionID.MatchString(body.ID):
 		err = errors.New("模型连接 ID 无效")
-	case len(body.Model) > 240 || len(body.BaseURL) > 500 || len(body.APIKey) > 4096:
+	case len(body.Name) > 200 || len(body.Model) > 240 || len(body.BaseURL) > 500 || len(body.APIKey) > 4096:
 		err = errors.New("请检查模型 ID、API 地址和密钥")
 	default:
 		config, err = body.modelConnection.validatedConfig(strings.TrimSpace(body.APIKey))
@@ -499,6 +533,12 @@ func (a *app) providerModels(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	started := time.Now()
 	if body.Test && strings.TrimSpace(config.Model) != "" {
+		if config.OnUsage == nil {
+			a.meterConnection(logProfile, &config)
+		}
+		if config.MagpiePrices != nil && logProfile.Icon == "magpie" {
+			selectedModel(ctx, config)
+		}
 		if err := distill.TestModel(ctx, config); err != nil {
 			a.recordEvent(platformEvent{
 				Area:    "model",

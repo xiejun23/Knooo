@@ -213,11 +213,19 @@ func readBackupReport(rows *sql.Rows) (backupReport, error) {
 	if err := rows.Scan(&row.Scope, &report, &row.ReportRevision, &draft, &row.DraftRevision); err != nil {
 		return row, err
 	}
-	if err := json.Unmarshal([]byte(report), &row.Report); err != nil {
+	raw, err := readReportValue(report)
+	if err == nil {
+		err = json.Unmarshal(raw, &row.Report)
+	}
+	if err != nil {
 		return row, err
 	}
 	if draft.Valid {
-		if err := json.Unmarshal([]byte(draft.String), &row.Draft); err != nil {
+		raw, err := readReportValue(draft.String)
+		if err == nil {
+			err = json.Unmarshal(raw, &row.Draft)
+		}
+		if err != nil {
 			return row, err
 		}
 	}
@@ -334,23 +342,35 @@ func (a *app) importBackup(ctx context.Context, backup workspaceBackup) (backupI
 			return restored, err
 		}
 	}
+	var files reportStorage
+	committed := false
+	defer func() { files.finish(committed) }()
 	for _, row := range backup.Reports {
-		report, err := json.Marshal(row.Report)
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM report_documents WHERE scope=?)", row.Scope).Scan(&exists); err != nil {
+			return restored, err
+		}
+		if exists {
+			restored.Skipped++
+			continue
+		}
+		report, err := a.stageReport(ctx, tx, &files, row.Scope, row.Report, false)
 		if err != nil {
 			return restored, err
 		}
 		var draft any
 		if row.Draft != nil {
-			raw, err := json.Marshal(row.Draft)
+			draft, err = a.stageReport(ctx, tx, &files, row.Scope, *row.Draft, true)
 			if err != nil {
 				return restored, err
 			}
-			draft = string(raw)
 		}
 		if err := put(`INSERT INTO report_documents(scope, report, report_revision, draft, draft_revision)
 			VALUES(?,?,?,?,?) ON CONFLICT(scope) DO NOTHING`, row.Scope, string(report), row.ReportRevision, draft, row.DraftRevision); err != nil {
 			return restored, err
 		}
 	}
-	return restored, tx.Commit()
+	err = tx.Commit()
+	committed = err == nil
+	return restored, err
 }

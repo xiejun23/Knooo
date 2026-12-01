@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, CalendarDays, Check, ChevronDown, ChevronRight, CircleHelp, Copy, FileStack, FileText, Folder, FolderGit2, LayoutList, ListChecks, ListTree, MessagesSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Pin, Plus, RefreshCw, ScanText, Search, SlidersHorizontal, SquareTerminal, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChartNoAxesColumnIncreasing, CalendarDays, Check, Cpu, History, Settings, ChevronDown, ChevronRight, CircleHelp, Copy, FileStack, FileText, Folder, FolderGit2, LayoutList, ListChecks, ListTree, MessagesSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Pin, Plus, RefreshCw, ScanText, Search, SlidersHorizontal, SquareTerminal, X } from 'lucide-react';
 import { ModelPicker, SettingsWorkspace, type Connections, type Profile } from './models';
 import { PanelGrip } from './panels';
 import { Pagination } from './pagination';
@@ -9,9 +9,11 @@ import { EagleLoading, EagleMark } from './eagle';
 import { AboutContent, UpdateButton, type About, type Update, type UpdateActivity } from './about';
 import { DateRangePicker, ReviewDropdown, dateValue, dayStart, rangeLabel, type DateInterval } from './date-range';
 import { PlatformLogs } from './logs';
+import { UsageDashboard } from './usage';
+import { ReportEntry, ReportHistory, type HistoryReport } from './report-history';
 import { ReportDocument, type WorkReport } from './report-document';
 
-type Page = 'review' | 'search' | 'sessions' | 'notes' | 'reports' | 'logs' | 'settings' | 'about';
+type Page = 'review' | 'search' | 'sessions' | 'notes' | 'reports' | 'logs' | 'usage' | 'settings' | 'about';
 type Session = AgentSource & { id: string; project: string; projectPath: string; platform:string; wsl?:string; sourceRoot:string; title: string; cwd: string; path: string; start: string; updated: string; parentId?: string; archived?:boolean; count: number; messages?: Message[] };
 type Message = { id: string; role: string; text: string; timestamp: string; line: number };
 type ProjectSource = Location & {project:string;projectPath:string};
@@ -45,7 +47,7 @@ const nav = [
  { id: 'review', label: '工作回顾', icon: LayoutList }, { id: 'search', label: '搜索', icon: Search },
  { id: 'sessions', label: '会话', icon: MessagesSquare }, { id: 'notes', label: '知识库', icon: BookOpen },
  { id: 'reports', label: '工作报告', icon: FileStack }, { id: 'logs', label: '平台日志', icon: ListTree },
- { id: 'settings', label: '本机设置', icon: SlidersHorizontal },
+ { id: 'usage', label: '用量', icon: ChartNoAxesColumnIncreasing }, { id: 'settings', label: '本机设置', icon: SlidersHorizontal },
  { id: 'about', label: '关于', icon: CircleHelp },
 ] as const;
 const narrowLayout = 920;
@@ -89,7 +91,15 @@ const projectKey = (source:ProjectSource) => JSON.stringify([locationKey(source)
 const projectOrigin = (session:Session) => `${locationLabel(session)}${session.projectPath ? ` · ${displayPath(session.projectPath)}` : ''}`;
 
 function App() {
- const [page, setPage] = useState<Page>(()=>new URLSearchParams(location.search).get('view') === 'sessions' ? 'sessions' : 'review');
+ const [page, setPage] = useState<Page>(() => {
+  const view = new URLSearchParams(location.search).get('view');
+  return view === 'sessions' || view === 'usage' ? view : 'review';
+ });
+ const [settingsOpen,setSettingsOpen] = useState(false);
+ const [settingsSection,setSettingsSection] = useState<'providers'|'system'>('providers');
+ function openSettings(section:'providers'|'system') {
+  setSettingsOpen(true);setSettingsSection(section);navigate('settings');
+ }
  const [reviewLogs,setReviewLogs] = useState(false);
  const [about, setAbout] = useState<About|null>();
  const [update, setUpdate] = useState<Update>();
@@ -134,7 +144,8 @@ function App() {
  const listingApplied = useRef(0);
  const current = nav.find(item => item.id === page)!;
  const narrow = viewport < narrowLayout;
- const showReader = !!focus && !readerCollapsed && page !== 'settings';
+ const readerAvailable = !!focus && page !== 'settings' && page !== 'usage';
+ const showReader = readerAvailable && !readerCollapsed;
  const left = navCollapsed ? 54 : leftWidth;
  const maxRight = Math.min(rightBounds.max,Math.max(rightBounds.min,viewport-left-358));
  const maxLeft = Math.min(leftBounds.max,Math.max(leftBounds.min,viewport-(showReader ? rightBounds.min : 0)-358));
@@ -355,7 +366,10 @@ function App() {
    </button>}
    <div className="rail-navigation">
     <nav className="nav-group" aria-label="工作台">{nav.slice(0,5).map(({id,label,icon:Icon})=><button key={id} className={`nav-item ${page===id ? 'active' : ''}`} title={label} aria-label={label} aria-current={page===id ? 'page' : undefined} onClick={()=>navigate(id)}><Icon size={18} strokeWidth={1.75}/><span>{label}</span></button>)}</nav>
-    <nav className="nav-group system" aria-label="应用">{nav.slice(5).map(({id,label,icon:Icon})=><button key={id} className={`nav-item ${page===id ? 'active' : ''}`} title={label} aria-label={label} aria-current={page===id ? 'page' : undefined} onClick={()=>navigate(id)}><Icon size={18} strokeWidth={1.75}/><span>{label}</span></button>)}</nav>
+    <nav className="nav-group system" aria-label="应用">{nav.slice(5).map(({id,label,icon:Icon})=>id==='settings'
+     ? <div key={id}><button className="nav-item" title={label} aria-label={label} aria-controls="settings-menu" aria-expanded={settingsOpen} onClick={()=>setSettingsOpen(!settingsOpen)}><Icon size={18}/><span>{label}</span><span className="nav-chevron">{settingsOpen ? <ChevronDown size={14}/> : <ChevronRight size={14}/>}</span></button>
+      <div id="settings-menu" hidden={!settingsOpen}>{([{id:'providers',label:'供应商',icon:Cpu},{id:'system',label:'系统设置',icon:Settings}] as const).map(item=><button key={item.id} title={item.label} aria-label={item.label} aria-current={page==='settings' && settingsSection===item.id ? 'page' : undefined} className={`nav-item nav-child ${page==='settings' && settingsSection===item.id ? 'active' : ''}`} onClick={()=>openSettings(item.id)}><item.icon size={16}/><span>{item.label}</span></button>)}</div></div>
+     : <button key={id} className={`nav-item ${page===id ? 'active' : ''}`} title={label} aria-label={label} aria-current={page===id ? 'page' : undefined} onClick={()=>navigate(id)}><Icon size={18} strokeWidth={1.75}/><span>{label}</span></button>)}</nav>
    </div>
    {!narrow && <div className="rail-footer">
     <div className="rail-bottom">{about?.demo && <div><span className="connection-dot"/><span>演示工作区</span></div>}<button type="button" aria-label={appVersion ? `关于 Knooo，${appVersion}` : '关于 Knooo'} onClick={()=>navigate('about')}>{appVersion || '关于'}</button></div>
@@ -370,9 +384,9 @@ function App() {
   </aside>
   <div className="workbench">
    <header className="topbar">
-    <div className="crumb"><current.icon size={17} strokeWidth={1.75}/><span>{current.label}</span></div>
+    <div className="crumb"><current.icon size={17} strokeWidth={1.75}/><span>{current.label}</span>{page==='settings' && <><span aria-hidden="true">/</span><strong aria-current="page">{settingsSection==='providers' ? '供应商' : '系统设置'}</strong></>}</div>
     <form className="global-search" onSubmit={search}><Search size={16}/><input ref={searchBox} value={query} onChange={e=>setQuery(e.target.value)} aria-label="搜索会话原文或路径" placeholder="搜索会话原文或路径"/><kbd>Ctrl K</kbd></form>
-    {focus && page !== 'settings' && <button ref={readerToggle} className="icon-button restore-reader" aria-controls="session-reader" aria-expanded={showReader} aria-label={showReader ? '收起阅读器' : '展开阅读器'} title={showReader ? '收起阅读器' : '展开阅读器'} onClick={()=>setReaderCollapsed(!readerCollapsed)}>{showReader ? <PanelRightClose size={18}/> : <PanelRightOpen size={18}/>}</button>}
+    {readerAvailable && <button ref={readerToggle} className="icon-button restore-reader" aria-controls="session-reader" aria-expanded={showReader} aria-label={showReader ? '收起阅读器' : '展开阅读器'} title={showReader ? '收起阅读器' : '展开阅读器'} onClick={()=>setReaderCollapsed(!readerCollapsed)}>{showReader ? <PanelRightClose size={18}/> : <PanelRightOpen size={18}/>}</button>}
     {about && update?.available && <UpdateButton update={update} activity={updateActivity} repository={about.repository} onInstall={()=>void installUpdate()}/>}
     {windowPinned !== undefined && <button type="button" className="icon-button window-pin" aria-label="窗口置顶" aria-pressed={windowPinned}
      aria-disabled={pinPending} title={windowPinned ? '取消窗口置顶' : '窗口置顶'} onClick={()=>void toggleWindowPin()}>
@@ -387,7 +401,7 @@ function App() {
      <div className="review-controls"><ReviewDates range={reviewRange} onChange={setReviewRange}/><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/></div>
      {review ? <WorkReview review={review} selected={reviewProjects} onSelect={setReviewProjects}
       collapsed={collapsedReviewProjects} onCollapse={setCollapsedReviewProjects}
-      demo={about?.demo===true} onSettings={()=>navigate('settings')} onLogs={()=>navigate('logs',true)}
+      demo={about?.demo===true} onSettings={()=>openSettings('providers')} onLogs={()=>navigate('logs',true)}
       onBrowse={()=>navigate('sessions')} onSearch={()=>{navigate('search');searchBox.current?.focus();}}
       onRetry={retryReviewSession} onSaveNote={saveReviewNote} open={open}/> : !error && <EagleLoading label="正在读取工作回顾"/>}
     </>}
@@ -404,9 +418,10 @@ function App() {
      {!searching && !error && !searchResult?.hits.length && <Empty icon={<Search size={25}/>} title={searched ? '没有匹配的会话' : '搜索会话'}><p>{searched ? '试试缩短关键字，或调整筛选范围。' : '输入一个工作中记得的关键词。'}</p></Empty>}
     </>}
     {page==='notes' && <><Heading title="知识库" description="把会话里值得复用的经验和练习保存下来。"/>{!notes ? <EagleLoading label="正在读取知识库"/> : notes.map(n=><article className="search-hit" key={n.id}><h3>{n.topic.title}</h3><p>{n.topic.lesson || n.topic.outcome || n.topic.problem}</p>{n.topic.exercise && <p className="muted">练习 · {n.topic.exercise}</p>}{n.topic.evidenceStale && <p className="feedback error">原文依据已变更或需要核对。</p>}<button className="button secondary" onClick={()=>{const id=n.topic.evidenceStale ? undefined : n.topic.evidence[0];open(n.sessionId,id,'raw',id ? n.topic.evidenceVersions?.[id] : undefined);}}>查看原文 <ArrowUpRight size={15}/></button></article>)}{notes?.length===0 && !error && <Empty icon={<BookOpen size={25}/>} title="还没有知识条目"><p>打开一条会话，在主题里点击「存入知识库」。</p><button className="button secondary" onClick={()=>navigate('sessions')}>查看会话 <ArrowRight size={15}/></button></Empty>}</>}
-    {page==='reports' && <><Heading title="工作报告" description="从工作回顾提炼所选期间的成果、发现和下一步。"/><Reports listing={listing} agentCounts={activeAgents} selectedAgents={selectedAgents} onAgentsChange={setAgents} profiles={connections.profiles} onOpen={open} fail={fail}/></>}
+    {page==='reports' && <Reports listing={listing} agentCounts={activeAgents} selectedAgents={selectedAgents} onAgentsChange={setAgents} profiles={connections.profiles} onOpen={open} fail={fail}/>}
     {page==='logs' && <><Heading title="平台日志" description="按级别、模块与时间范围排查会话扫描、自动回顾和模型连接记录。"/><PlatformLogs key={String(reviewLogs)} api={api} sessions={sessionMap} reviewOnly={reviewLogs} open={id=>open(id,undefined,'raw')}/></>}
-    {page==='settings' && <><Heading title="本机设置" description="管理模型连接、自动回顾与工作区备份。"/>{loadingConnections || about===undefined ? <EagleLoading label="正在读取本机设置"/> : <SettingsWorkspace connections={connections} api={api} onChange={loadConnections} demo={about?.demo===true}
+    {page==='usage' && <><Heading title="用量" description="统计此工作区中工作回顾、会话提炼、报告生成和连接测试消耗的 Token 与费用。"/><UsageDashboard api={api} onSettings={()=>openSettings('providers')}/></>}
+    {page==='settings' && <>{settingsSection==='system' && <Heading title="系统设置"/>}{loadingConnections || about===undefined ? <EagleLoading label="正在读取本机设置"/> : <SettingsWorkspace section={settingsSection} connections={connections} api={api} onChange={loadConnections} demo={about?.demo===true}
      downloadBackup={async()=> (await request('backup')).blob()}
      onRestore={()=>{setReviewTick(tick=>tick+1);void loadListing().catch(fail);}}/>}</>}
     {page==='about' && <>
@@ -420,7 +435,7 @@ function App() {
   {showReader && narrow && <button className="reader-backdrop" aria-label="收起阅读器" onClick={collapseReader}/>}
   {focus && <Reader key={focus.id} focus={focus} setFocus={setFocus} collapsed={!showReader} close={collapseReader} profile={profile} model={model} demo={about?.demo===true} childrenSessions={listing.sessions.filter(s=>s.parentId===focus.id)} parent={sessionMap.get(sessionMap.get(focus.id)?.parentId ?? '')} open={(id,anchor)=>open(id,anchor,anchor ? 'raw' : focus.tab)}
    panelGrip={showReader && !narrow && <PanelGrip side="right" width={displayRight} min={rightBounds.min} max={maxRight} onResize={setRightWidth}/>}
-   modelPicker={disabled=><ModelPicker key={profileId} profiles={connections.profiles} profileId={profileId} model={model} onSelect={selectProfile} onModel={setModel} api={api} onSettings={()=>navigate('settings')} demo={about?.demo===true} disabled={disabled}/>}/> }
+   modelPicker={disabled=><ModelPicker key={profileId} profiles={connections.profiles} profileId={profileId} model={model} onSelect={selectProfile} onModel={setModel} api={api} onSettings={()=>openSettings('providers')} demo={about?.demo===true} disabled={disabled}/>}/> }
  </div>;
 }
 
@@ -1275,6 +1290,8 @@ function Reader({focus,setFocus,collapsed,close,profile,model,modelPicker,panelG
 const reportPresets = [{id:'daily',label:'日报'},{id:'weekly',label:'周报'},{id:'monthly',label:'月报'}] as const;
 type ReportKind = typeof reportPresets[number]['id'] | 'custom';
 type SavedReport = {
+ markdownPath?:string;
+ resume?:boolean;
  report:WorkReport|null;
  reportRevision:number;
  draft:WorkReport|null;
@@ -1329,6 +1346,10 @@ function Reports({listing,agentCounts,selectedAgents,onAgentsChange,profiles,onO
   const today = dateValue(dayStart());
   return reportView ?? {kind:'daily',range:{from:today,to:today},projectKeyValue:''};
  });
+ const [showHistory,setShowHistory] = useState(false);
+ const [opened,setOpened] = useState<HistoryReport>();
+ const [collapsedScope,setCollapsedScope] = useState('');
+ const [historyRevision,refreshHistory] = useState(0);
  const {kind,range,projectKeyValue} = view;
  const [projectResult,setProjectResult] = useState<{query:string;projects:ProjectSource[];error?:string}>();
  const [reportResult,setReportResult] = useState<{scope:string;document?:SavedReport;error?:string}>();
@@ -1355,7 +1376,15 @@ function Reports({listing,agentCounts,selectedAgents,onAgentsChange,profiles,onO
   args.set('project',selected.projectPath);
   args.set('location',locationKey(selected));
  }
- const scope = !projectKeyValue || selected ? args.toString() : '';
+ // Match the server's saved scope so pending edits follow the report into history.
+ args.set('project',args.get('project') ?? '');
+ args.set('location',args.get('location') ?? '');
+ const agents = args.getAll('agent').sort();
+ args.delete('agent');
+ agents.forEach(agent=>args.append('agent',agent));
+ for (const key of ['from','to']) args.set(key,args.get(key)!.replace(/\+00:00$/,'Z'));
+ args.sort();
+ const scope = opened ? new URLSearchParams(opened.scope).toString() : (!showHistory && (!projectKeyValue || selected) ? args.toString() : '');
  const busy = reportInFlight.has(scope);
  const saving = savingReportDrafts.has(scope);
  const currentResult = reportResult?.scope===scope ? reportResult : undefined;
@@ -1419,19 +1448,23 @@ function Reports({listing,agentCounts,selectedAgents,onAgentsChange,profiles,onO
  function selectPreset(next:typeof reportPresets[number]['id']) {
   const today = dayStart();
   const start = next==='weekly' ? dayStart(-((today.getDay()+6)%7)) : next==='monthly' ? new Date(today.getFullYear(),today.getMonth(),1) : today;
-  updateReportView({kind:next,range:{from:dateValue(start),to:dateValue(today)}});
+  const last = new Date(start);
+  if (next==='weekly') last.setDate(start.getDate()+6);
+  if (next==='monthly') last.setMonth(start.getMonth()+1,0);
+  updateReportView({kind:next,range:{from:dateValue(start),to:dateValue(last)}});
  }
- async function generate(event:FormEvent) {
-  event.preventDefault();
-  if (!scope || reportInFlight.has(scope) || !currentProjects || currentProjects.error) return;
+ async function generate(resume=false) {
+  if (!scope || reportInFlight.has(scope) || (!opened && !resume && (!currentProjects || currentProjects.error))) return;
+  setCollapsedScope('');
   reportInFlight.add(scope);
   rerender(count=>count+1);
   try {
-   await api<WorkReport>(`report?${scope}`,{connectionId:connection?.id ?? ''});
+   await api<WorkReport>(`report?${scope}`,{connectionId:connection?.id ?? '',resume});
   } catch(err) {
    fail(err);
   } finally {
    reportInFlight.delete(scope);
+   refreshHistory(n=>n+1);
    notifyReportListeners(scope);
   }
  }
@@ -1457,6 +1490,7 @@ function Reports({listing,agentCounts,selectedAgents,onAgentsChange,profiles,onO
     draftRevision:useGenerated ? saved.draftRevision : pending?.revision,
     reportRevision:saved.reportRevision,
    });
+   refreshHistory(n=>n+1);
    if (useGenerated) updatePendingReport(scope);
    else if (pending) updatePendingReport(scope,{...pending,savedRevision:result.draftRevision});
   } catch(err) {
@@ -1467,11 +1501,40 @@ function Reports({listing,agentCounts,selectedAgents,onAgentsChange,profiles,onO
    rerender(count=>count+1);
   }
  }
- return <><form className="settings-box report-box" onSubmit={generate}>
+ const period = opened ?? range;
+ const documentContent = <> {busy && <p role="status" className="visually-hidden">正在提炼报告</p>}
+ {currentResult?.error && <p className="feedback error" role="alert">{currentResult.error}
+  <button className="button text-button" type="button" onClick={()=>notifyReportListeners(scope)}>重试</button>
+ </p>}
+ {!busy && scope && !currentResult && <p className="muted" role="status">正在读取已保存的报告…</p>}
+ {saved?.report && <ReportDocument key={scope} report={saved.report} draft={pending?.draft ?? saved.draft}
+  dirty={dirty} saving={saving} canReplace={!busy && !!saved.draft}
+  error={reportDraftErrors.get(scope)} onDraftChange={editDraft}
+  onSave={()=>saveDraft(false)} onDiscard={discardPendingDraft} onReplace={()=>saveDraft(true)}
+  period={rangeLabel(period)} project={opened?.project ?? selected?.project ?? ''} filename={`knooo-${period.from}-${period.to}.md`}
+  onOpen={(id,message,version)=>onOpen(id,version ? message : undefined,'raw',version)}/>}
+ {saved?.markdownPath && <p className="report-file-path muted">本机文件 · {saved.markdownPath}</p>}
+ {!busy && saved && !saved.report && !saved.resume && <Empty icon={<FileText size={22}/>} title="选择期间后生成报告"><p>可在这里阅读、编辑和导出成稿。</p></Empty>}
+ </>;
+ const actions = <>  <div className="report-actions">
+   <button className="button primary" type="button" onClick={()=>void generate()} disabled={busy || !scope || (!opened && (!currentProjects || !!currentProjects.error || (!!projectKeyValue && !selected)))}>{busy ? <EagleMark flying/> : <FileText size={16}/>} {busy ? '正在提炼报告…' : saved?.report ? '重新生成' : '生成报告'}</button>
+   {saved?.resume && <button className="button secondary" type="button" disabled={busy} onClick={()=>void generate(true)}><RefreshCw size={15}/>从断点继续</button>}
+   <span className="report-action-period muted">{rangeLabel(period)}</span>
+  </div>
+  {connection && <p className="report-model-note muted">生成时将期间的工作回顾摘要发送给 {connection.name}。</p>}
+  {legacyCache && <p className="report-model-note muted">检测到旧版浏览器缓存，其所属工作区无法确认。请在当前工作区重新生成报告。</p>}
+ </>;
+
+ if (showHistory) return <><Heading title="报告历史" action={<button className="button secondary" onClick={()=>{setOpened(undefined);setShowHistory(false);}}><ArrowLeft size={16}/>返回工作报告</button>}/>
+  <ReportHistory api={api} revision={historyRevision} opened={opened} openedTitle={pending?.draft.title ?? saved?.draft?.title} onOpen={setOpened}>
+   {actions}{documentContent}
+  </ReportHistory></>;
+ return <><Heading title="工作报告" description="从工作回顾提炼所选期间的成果、发现和下一步。" action={<button className="button secondary" onClick={()=>setShowHistory(true)}><History size={16}/>报告历史</button>}/>
+ <section className="settings-box report-box">
   <div className="report-toolbar">
    <div className="review-time">
     <div className="segments" role="group" aria-label="报告类型">{reportPresets.map(({id,label})=><button type="button" key={id} aria-pressed={kind===id} onClick={()=>selectPreset(id)}>{label}</button>)}</div>
-    <DateRangePicker range={range} active={kind==='custom'} onChange={next=>updateReportView({kind:'custom',range:next})}/>
+    <DateRangePicker range={range} active={kind==='custom'} onChange={next=>updateReportView({kind:next.from===next.to ? 'daily' : 'custom',range:next})}/>
    </div>
    <label className="select report-project"><Folder size={16}/><select aria-label="报告项目" title={selected?.projectPath ?? '全部项目'} value={selected ? projectKeyValue : ''} disabled={!groups.size} onChange={event=>updateReportView({projectKeyValue:event.target.value})}>
     <option value="">{!currentProjects ? '正在读取项目…' : currentProjects.error ? '项目读取失败' : groups.size ? '全部项目' : '期间无项目'}</option>
@@ -1482,25 +1545,11 @@ function Reports({listing,agentCounts,selectedAgents,onAgentsChange,profiles,onO
   </div>
   <AgentPicker counts={agentCounts} selected={selectedAgents} onChange={onAgentsChange}/>
   {currentProjects?.error && <p className="feedback error" role="alert">{currentProjects.error}</p>}
-  <div className="report-actions">
-   <button className="button primary" type="submit" disabled={busy || !currentProjects || !!currentProjects.error || (!!projectKeyValue && !selected)}>{busy ? <EagleMark flying/> : <FileText size={16}/>} {busy ? '正在提炼报告…' : saved?.report ? '重新生成' : '生成报告'}</button>
-   <span className="report-action-period muted">{rangeLabel(range)}</span>
-  </div>
-  {connection && <p className="report-model-note muted">生成时将期间的工作回顾摘要发送给 {connection.name}。</p>}
-  {legacyCache && <p className="report-model-note muted">检测到旧版浏览器缓存，其所属工作区无法确认。请在当前工作区重新生成报告。</p>}
- </form>
- {busy && <p role="status" className="visually-hidden">正在提炼报告</p>}
- {currentResult?.error && <p className="feedback error" role="alert">{currentResult.error}
-  <button className="button text-button" type="button" onClick={()=>notifyReportListeners(scope)}>重试</button>
- </p>}
- {!busy && scope && !currentResult && <p className="muted" role="status">正在读取已保存的报告…</p>}
- {saved?.report && <ReportDocument key={scope} report={saved.report} draft={pending?.draft ?? saved.draft}
-  dirty={dirty} saving={saving} canReplace={!busy && !!saved.draft}
-  error={reportDraftErrors.get(scope)} onDraftChange={editDraft}
-  onSave={()=>saveDraft(false)} onDiscard={discardPendingDraft} onReplace={()=>saveDraft(true)}
-  period={rangeLabel(range)} project={selected?.project ?? ''} filename={`knooo-${from}-${to}.md`}
-  onOpen={(id,message,version)=>onOpen(id,version ? message : undefined,'raw',version)}/>}
- {!busy && saved && !saved.report && <Empty icon={<FileText size={22}/>} title="选择期间后生成报告"><p>可在这里阅读、编辑和导出成稿。</p></Empty>}
+  {actions}
+ </section>
+ {saved?.report ? <ReportEntry key={scope} title={pending?.draft.title || saved.draft?.title || saved.report.title} kind={kind}
+  subtitle={`${rangeLabel(range)} · ${selected?.project || '全部项目'}`} expanded={collapsedScope!==scope}
+  onToggle={()=>setCollapsedScope(collapsedScope===scope ? '' : scope)}>{documentContent}</ReportEntry> : documentContent}
  </>;
 }
 

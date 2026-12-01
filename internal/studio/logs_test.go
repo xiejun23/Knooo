@@ -160,6 +160,61 @@ func TestPlatformLogsKeepNewestEventsAndPaginate(t *testing.T) {
 	}
 }
 
+func TestPlatformLogsGroupBatchRetriesBeforeFiltering(t *testing.T) {
+	a := openReviewTestApp(t, "", reviewTestSession())
+	at := time.Date(2026, 11, 30, 23, 58, 0, 0, time.UTC)
+	add := func(session, cause string, consumed, number int, retry bool) {
+		t.Helper()
+		event := platformEvent{Area: "review", Level: "error", Action: "回顾内容校验失败", SessionID: session,
+			Message: fmt.Sprintf("模型未返回有效的工作回顾：第 1 个问题：%s（已处理 %d 条消息，当前批次第 %d 次失败）\n模型：M3", cause, consumed, number)}
+		if retry {
+			event.RetryAt = at.Add(time.Minute).Format(time.RFC3339)
+		}
+		a.recordEventAt(at, event)
+		at = at.Add(time.Minute)
+	}
+	query := func(filters string) platformLogsResponse {
+		t.Helper()
+		var result platformLogsResponse
+		raw := reviewTestRequest(t, a, http.MethodGet, "/api/logs?"+filters, "")
+		if err := json.Unmarshal([]byte(raw), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	add("A", "只在首次出现的原因", 2, 1, true)
+	add("B", "另一会话", 2, 1, true)
+	add("A", "缺少用户消息依据", 2, 2, true)
+	pending := query("level=warning&pageSize=1")
+	if pending.Total != 2 || len(pending.Events) != 1 || len(pending.Events[0].Attempts) != 2 ||
+		pending.Counts.Levels["error"] != 0 {
+		t.Fatalf("pending retries: %+v", pending)
+	}
+	add("A", "缺少支持做法或结果的 Agent 回复依据", 2, 3, false)
+	group := query("level=error&from=2026-12-01T00:00:00Z&q=只在首次出现的原因")
+	if group.Total != 1 || len(group.Events) != 1 || group.Counts.All != 1 || group.Counts.Levels["error"] != 1 {
+		t.Fatalf("expected one searchable batch after midnight: %+v", group)
+	}
+	event := group.Events[0]
+	if event.SessionID != "A" || !strings.Contains(event.Title, "停止自动重试") ||
+		!strings.Contains(event.Summary, "没有引用对应的 Agent 回复") || len(event.Attempts) != 3 {
+		t.Fatalf("missing final cause or history: %+v", event)
+	}
+	for i, attempt := range event.Attempts {
+		if attempt.Number != i+1 || (attempt.RetryAt == "") != (i == 2) || !strings.Contains(attempt.Message, "模型：M3") {
+			t.Fatalf("unexpected attempt %d: %+v", i, attempt)
+		}
+	}
+	add("A", "缺少用户消息依据", 2, 1, true) // A fresh retry sequence at the same checkpoint.
+	add("A", "不同进度", 8, 2, true)
+	separate := query("area=review")
+	if separate.Total != 4 || separate.Counts.Levels["warning"] != 3 ||
+		len(separate.Events[0].Attempts) != 1 || len(separate.Events[1].Attempts) != 1 ||
+		!strings.Contains(separate.Events[1].Summary, "没有引用用户发言") {
+		t.Fatalf("merged unrelated runs: %+v", separate)
+	}
+}
+
 func TestPlatformLogsTimeRangeKeywordAndFacets(t *testing.T) {
 	a := openReviewTestApp(t, "", reviewTestSession())
 	t1 := time.Date(2026, 11, 20, 8, 30, 0, 0, time.UTC)

@@ -551,10 +551,12 @@ func TestReviewCorrectsInvalidFirstBatchOnce(t *testing.T) {
 					}
 					reply = corrected
 				}
-				io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":`+jsonString(reply)+`}}]}`)
+				io.WriteString(w, `{"usage":{"prompt_tokens":20,"completion_tokens":4},"choices":[{"finish_reason":"stop","message":{"content":`+jsonString(reply)+`}}]}`)
 			}))
 			defer gateway.Close()
 			config := Config{Provider: "gateway", Model: "review-test", BaseURL: gateway.URL, InputBudget: MinInputBudget}
+			var totals []int64
+			config.OnUsage = func(u Usage) { totals = append(totals, u.Total) }
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			var checkpoints []int
@@ -565,6 +567,9 @@ func TestReviewCorrectsInvalidFirstBatchOnce(t *testing.T) {
 				}
 				return nil
 			})
+			if !slices.Equal(totals, []int64{24, 24}) {
+				t.Fatalf("billable attempts = %v, want both original and correction", totals)
+			}
 			if err != nil || len(requests) != 2 || !slices.Equal(checkpoints, []int{len(messages)}) {
 				t.Fatalf("requests=%d, checkpoints=%v, err=%v", len(requests), checkpoints, err)
 			}

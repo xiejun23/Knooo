@@ -208,7 +208,7 @@ func TestReportLocallyCompletesModelOmissions(t *testing.T) {
 
 func TestReportKeepsUnansweredQuestionsSeparateFromFollowUps(t *testing.T) {
 	question := distill.Topic{Title: "排查导入失败", Problem: "为什么导入会失败？", Status: "open", Evidence: []string{"ask"}}
-	topic, ok := reportTopic(question, map[string]string{"ask": "user"}, map[string]int{"ask": 0})
+	topic, ok := reportTopic(question, map[string]*sessions.Message{"ask": {Role: "user"}}, map[string]int{"ask": 0})
 	if !ok || reportTypeFor(topic) != distill.ReportQuestion || reportStatus(topic.Status) != "待确认" ||
 		topic.Title != question.Problem || !slices.Equal(topic.Evidence, question.Evidence) {
 		t.Fatalf("expected an unanswered question with its original evidence: %+v", topic)
@@ -235,9 +235,9 @@ func TestReportCombinesOnlyStronglyAssociatedWork(t *testing.T) {
 		fact("检查 C++ 编译", "verified", "未识别项目的结论"),
 	}}
 	facts := prepareReportFacts([]reportFactGroup{first, second, unknown}, false)
-	if facts[0].model.Work == 0 || facts[0].model.Work != facts[3].model.Work ||
-		facts[0].model.Work == facts[1].model.Work || facts[0].model.Work == facts[5].model.Work || facts[0].model.Work == facts[6].model.Work ||
-		facts[2].model.Work != 0 || facts[4].model.Work != 0 || facts[7].model.Work != 0 {
+	if facts[0].Model.Work == 0 || facts[0].Model.Work != facts[3].Model.Work ||
+		facts[0].Model.Work == facts[1].Model.Work || facts[0].Model.Work == facts[5].Model.Work || facts[0].Model.Work == facts[6].Model.Work ||
+		facts[2].Model.Work != 0 || facts[4].Model.Work != 0 || facts[7].Model.Work != 0 {
 		t.Fatalf("project and original problem must match to associate work: %+v", facts)
 	}
 	local, _ := reportSections(facts, nil, 15)
@@ -418,4 +418,25 @@ func reportSourceIDs(report workReport) []string {
 		}
 	}
 	return ids
+}
+
+func TestReportDatesUserFeedbackByItsSource(t *testing.T) {
+	item := reviewTestSession()
+	item.Messages = append(item.Messages, sessions.Message{ID: "retest", Role: "user", Text: "重启复测通过。", Timestamp: "2026-04-04T08:00:00Z"})
+	a := openReviewTestApp(t, t.TempDir(), item)
+	const feedback = "用户反馈：重启复测通过。"
+	insertLegacyReview(t, a, item, []distill.Topic{{Title: "配置持久化", Problem: "确认配置持久化", Approach: "修改写入逻辑",
+		Outcome: feedback, Status: "verified", Evidence: []string{"old-user", "old-answer", "retest"}}})
+	request := func(from, to string) workReport {
+		return decodeTestReport(t, []byte(reviewTestRequest(t, a, "GET", "/api/report?kind=daily&from="+from+"T00:00:00Z&to="+to+"T00:00:00Z", "")))
+	}
+	first := request("2026-04-03", "2026-04-04")
+	if strings.Contains(first.Markdown, feedback) || strings.Contains(first.Markdown, "已验证") {
+		t.Errorf("later feedback leaked into the previous day: %s", first.Markdown)
+	}
+	next := request("2026-04-04", "2026-04-05")
+	if !strings.Contains(next.Markdown, feedback) || !strings.Contains(next.Markdown, "已验证") ||
+		strings.Contains(next.Markdown, "修改写入逻辑") || !slices.Equal(reportSourceIDs(next), []string{"retest"}) {
+		t.Errorf("expected only dated user verification: %s", next.Markdown)
+	}
 }

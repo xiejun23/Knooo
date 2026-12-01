@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 type Model struct {
@@ -31,6 +32,10 @@ func listModels(ctx context.Context, config Config, transport http.RoundTripper)
 	}
 	endpoint := base + "/models"
 	models := []Model{}
+	var prices map[string]magpieRate
+	if config.MagpiePrices != nil {
+		prices = make(map[string]magpieRate)
+	}
 	seen := map[string]bool{}
 	add := func(model Model) {
 		if model.ID != "" && !seen[model.ID] {
@@ -39,12 +44,15 @@ func listModels(ctx context.Context, config Config, transport http.RoundTripper)
 		}
 	}
 	for range 10 {
-		data, err := request(ctx, http.MethodGet, endpoint, headers, nil, transport)
+		data, err := request(ctx, http.MethodGet, endpoint, headers, nil, transport, nil)
 		if err != nil {
 			return nil, err
 		}
 		var page struct {
-			Data   []Model `json:"data"`
+			Data []struct {
+				Model
+				Pricing json.RawMessage `json:"pricing"`
+			} `json:"data"`
 			Models []struct {
 				Slug        string   `json:"slug"`
 				CodexName   string   `json:"display_name"`
@@ -62,8 +70,14 @@ func listModels(ctx context.Context, config Config, transport http.RoundTripper)
 			(page.Data == nil && !(page.Models != nil && (config.IsGateway() || provider == "gemini"))) {
 			return nil, errors.New("服务商返回了无法识别的模型目录，请检查 API 地址，或手动填写模型 ID 后测试连接")
 		}
-		for _, model := range page.Data {
-			add(model)
+		for _, item := range page.Data {
+			if prices != nil && len(item.Pricing) != 0 && !seen[item.ID] {
+				var rate magpieRate
+				if json.Unmarshal(item.Pricing, &rate) == nil {
+					prices[item.ID] = rate
+				}
+			}
+			add(item.Model)
 		}
 		for _, model := range page.Models {
 			if config.IsGateway() && model.Slug != "" {
@@ -78,6 +92,24 @@ func listModels(ctx context.Context, config Config, transport http.RoundTripper)
 		case provider == "anthropic" && page.HasMore && page.LastID != "":
 			endpoint = base + "/models?after_id=" + url.QueryEscape(page.LastID)
 		default:
+			if len(prices) != 0 {
+				for _, m := range models {
+					if _, exists := prices[m.ID]; !exists {
+						prices[m.ID] = magpieRate{}
+					}
+				}
+				// Magpie defines USD/token. Other compatible gateways can use different units.
+				probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+				data, err := request(probeCtx, http.MethodGet, strings.TrimSuffix(base, "/v1")+"/api/hello", http.Header{"User-Agent": {"knooo"}}, nil, transport, nil)
+				cancel()
+				var service struct{ Name string }
+				if err != nil || json.Unmarshal(data, &service) != nil || service.Name != "magpie" {
+					prices = nil
+				}
+			}
+			if config.MagpiePrices != nil {
+				config.MagpiePrices.rates.Store(&prices)
+			}
 			sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
 			return models, nil
 		}

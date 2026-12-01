@@ -42,6 +42,9 @@ type Event = {
  area: AreaId;
  level: LevelId;
  action: string;
+ title?: string;
+ summary?: string;
+ attempts?: { number: number; time: string; message: string; retryAt?: string }[];
  message?: string;
  sessionId?: string;
  retryAt?: string;
@@ -151,19 +154,23 @@ function groupEvents(events: Event[], groupBy: GroupBy): LogGroup[] {
 
 function formatCopyText(event: Event, sessionTitle?: string) {
  const lines = [
-  `[${levels[event.level] ?? event.level}] ${areas[event.area]?.label ?? event.area} · ${event.action}`,
+  `[${levels[event.level] ?? event.level}] ${areas[event.area]?.label ?? event.area} · ${event.title ?? event.action}`,
   `时间：${fullTimeFormat.format(new Date(event.time))}`,
  ];
- if (event.message) lines.push(`详情：${event.message}`);
- if (event.retryAt) lines.push(`可自动重试时间：${fullTimeFormat.format(new Date(event.retryAt))}`);
+ if (event.summary) lines.push(event.summary);
+ if (event.attempts?.length) {
+  for (const attempt of event.attempts) {
+   lines.push(`第 ${attempt.number} 次尝试 · ${fullTimeFormat.format(new Date(attempt.time))}`, attempt.message);
+   if (attempt.retryAt) lines.push(`当时计划重试：${fullTimeFormat.format(new Date(attempt.retryAt))}`);
+  }
+ } else {
+  if (event.message && event.message !== event.summary) lines.push(event.message);
+  if (event.retryAt) lines.push(`当时计划重试：${fullTimeFormat.format(new Date(event.retryAt))}`);
+ }
  if (event.sessionId) {
   lines.push(sessionTitle ? `会话：${sessionTitle} (${event.sessionId})` : `会话 ID：${event.sessionId}`);
  }
  return lines.join('\n');
-}
-
-function isLongMessage(message: string) {
- return message.length > messagePreviewLimit || message.split('\n').length > 3;
 }
 
 function LogEntryRow({
@@ -189,7 +196,11 @@ function LogEntryRow({
  const validTime = !Number.isNaN(parsed.getTime());
  const stamp = validTime ? (groupBy === 'day' ? clockFormat.format(parsed) : shortDateClockFormat.format(parsed)) : event.time;
  const fullStamp = validTime ? fullTimeFormat.format(parsed) : event.time;
- const longMsg = !!event.message && isLongMessage(event.message);
+ const title = event.title ?? event.action;
+ const summary = event.summary || event.message || '';
+ const longSummary = summary.length > messagePreviewLimit;
+ const history = event.attempts ?? [];
+ const hasDetails = history.length > 0 || (!!event.message && event.message !== summary);
 
  async function copyEntry() {
   try {
@@ -212,24 +223,32 @@ function LogEntryRow({
   </div>
   <article className="log-entry-body">
    <div className="log-entry-head">
-    <h4>{event.action}</h4>
+    <h4>{title}</h4>
     <div className="log-entry-tags">
      {groupBy === 'day' && <span className="log-area-tag">{areas[event.area].label}</span>}
-     <button type="button" className="log-copy-btn" aria-label={`复制「${event.action}」日志`} onClick={() => void copyEntry()}>
+     <button type="button" className="log-copy-btn" aria-label={`复制「${title}」日志`} onClick={() => void copyEntry()}>
       {copied ? <><Check size={13} aria-hidden="true"/><span>已复制</span></> : <><Copy size={13} aria-hidden="true"/><span>复制</span></>}
      </button>
     </div>
    </div>
-   {event.message && <div className="log-entry-message-wrap">
-    <p className={`log-entry-message${longMsg && !expanded ? ' is-clamped' : ''}`}>{event.message}</p>
-    {longMsg && <button type="button" className="text-button log-expand-btn" onClick={() => setExpanded(value => !value)}>
-     {expanded ? '收起详情' : '展开全文'}
+   {summary && <div className="log-entry-message-wrap">
+    <p className={`log-entry-message${longSummary && !expanded ? ' is-clamped' : ''}`}>{summary}</p>
+    {(hasDetails || longSummary) && <button type="button" className="text-button log-expand-btn" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+     {expanded ? <ChevronDown size={14}/> : <ChevronRight size={14}/>}
+     {expanded ? '收起详情' : history.length > 1 ? `查看 ${history.length} 次尝试` : '查看详情'}
     </button>}
+    {expanded && hasDetails && (history.length > 0 ? <ol className="log-entry-details">
+     {history.map(attempt => <li key={attempt.number}>
+      <strong>第 {attempt.number} 次尝试</strong> · <time dateTime={attempt.time}>{fullTimeFormat.format(new Date(attempt.time))}</time>
+      <p>{attempt.message}</p>
+      {attempt.retryAt && <span>当时计划重试 · <time dateTime={attempt.retryAt}>{fullTimeFormat.format(new Date(attempt.retryAt))}</time></span>}
+     </li>)}
+    </ol> : <div className="log-entry-details"><p>{event.message}</p></div>)}
    </div>}
    {(event.retryAt || event.sessionId) && <div className="log-entry-foot">
     {event.retryAt && <span className="log-retry-note">
      <Clock3 size={13} aria-hidden="true"/>
-     <span>可自动重试时间 <time dateTime={event.retryAt}>{fullTimeFormat.format(new Date(event.retryAt))}</time></span>
+     <span>当时计划重试 · <time dateTime={event.retryAt}>{fullTimeFormat.format(new Date(event.retryAt))}</time></span>
     </span>}
     {event.sessionId && (sessionTitle ?
      <button type="button" className="button text-button log-session-link" title={event.sessionId} onClick={() => open(event.sessionId!)}>
@@ -547,8 +566,7 @@ export function PlatformLogs({ api, sessions, reviewOnly, open }: {
 
     <section className="changelog-side-card logs-side-note" aria-labelledby="logs-retention-heading">
      <h3 id="logs-retention-heading">排查说明</h3>
-     <p>当前范围共 <strong>{counts.all}</strong> 条记录。平台自动保留最近 1,000 条运行事件，按时间倒序分页读取。</p>
-     <p>点击右侧级别或模块可组合定位异常；带会话关联的日志可直接打开右侧阅读器核对原文。</p>
+     <p>保留最近 1,000 条原始记录。同一批回顾的多次尝试合并显示，按最后一次尝试的时间筛选。</p>
      {hasFilter && <button type="button" className="button secondary logs-reset-side" onClick={clearFilters}>重置全部筛选</button>}
     </section>
    </aside>

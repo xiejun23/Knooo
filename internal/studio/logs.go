@@ -20,14 +20,17 @@ const (
 )
 
 type platformEvent struct {
-	ID        int64  `json:"id"`
-	Time      string `json:"time"`
-	Area      string `json:"area"`
-	Level     string `json:"level"`
-	Action    string `json:"action"`
-	SessionID string `json:"sessionId,omitempty"`
-	Message   string `json:"message,omitempty"`
-	RetryAt   string `json:"retryAt,omitempty"`
+	Title     string       `json:"title,omitempty"`
+	Summary   string       `json:"summary,omitempty"`
+	Attempts  []logAttempt `json:"attempts,omitempty"`
+	ID        int64        `json:"id"`
+	Time      string       `json:"time"`
+	Area      string       `json:"area"`
+	Level     string       `json:"level"`
+	Action    string       `json:"action"`
+	SessionID string       `json:"sessionId,omitempty"`
+	Message   string       `json:"message,omitempty"`
+	RetryAt   string       `json:"retryAt,omitempty"`
 }
 
 type platformLogCounts struct {
@@ -57,22 +60,11 @@ func (a *app) recordEventAt(at time.Time, event platformEvent) {
 	}
 }
 
-func parseLogBound(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", nil
+func parseLogBound(raw string) (time.Time, error) {
+	if strings.TrimSpace(raw) == "" {
+		return time.Time{}, nil
 	}
-	parsed, err := time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		return "", err
-	}
-	utc := parsed.UTC()
-	if utc.Nanosecond() == 0 {
-		// Whole-second UTC prefix compares accurately against both legacy RFC3339Nano
-		// rows (which omit trailing zeros) and fixed-width nanosecond rows.
-		return utc.Format("2006-01-02T15:04:05"), nil
-	}
-	return utc.Format("2006-01-02T15:04:05.000000000Z"), nil
+	return time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
 }
 
 func parsePositiveInt(raw string, fallback int) (int, bool) {
@@ -124,121 +116,43 @@ func (a *app) platformLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	keyword := strings.ToLower(strings.TrimSpace(query.Get("q")))
 
-	// Common time + keyword predicate.
-	const baseWhere = `(?='' OR time>=?) AND (?='' OR time<?)
- AND (?='' OR instr(lower(action),?)>0 OR instr(lower(message),?)>0 OR instr(lower(session),?)>0)`
-	baseArgs := []any{fromBound, fromBound, toBound, toBound, keyword, keyword, keyword, keyword}
-
+	events, err := a.groupedPlatformLogs(r.Context())
+	if err != nil {
+		http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
+		return
+	}
 	counts := platformLogCounts{
 		Levels: map[string]int{"error": 0, "warning": 0, "info": 0},
 		Areas:  map[string]int{"review": 0, "scan": 0, "model": 0},
 	}
-
-	// Count total logs in time + keyword scope.
-	if err := a.db.QueryRowContext(r.Context(),
-		`SELECT COUNT(*) FROM platform_logs WHERE `+baseWhere, baseArgs...).Scan(&counts.All); err != nil {
-		http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
-		return
-	}
-
-	// Level facet counts (respecting area + time + keyword so users can switch levels smoothly).
-	levelArgs := append([]any{area, area}, baseArgs...)
-	levelRows, err := a.db.QueryContext(r.Context(),
-		`SELECT level, COUNT(*) FROM platform_logs WHERE (?='' OR area=?) AND `+baseWhere+` GROUP BY level`,
-		levelArgs...)
-	if err != nil {
-		http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
-		return
-	}
-	for levelRows.Next() {
-		var name string
-		var n int
-		if err := levelRows.Scan(&name, &n); err != nil {
-			levelRows.Close()
-			http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
-			return
-		}
-		counts.Levels[name] = n
-	}
-	if err := levelRows.Err(); err != nil {
-		levelRows.Close()
-		http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
-		return
-	}
-	levelRows.Close()
-
-	// Area facet counts (respecting level + time + keyword so users see which modules match).
-	areaArgs := append([]any{level, level}, baseArgs...)
-	areaRows, err := a.db.QueryContext(r.Context(),
-		`SELECT area, COUNT(*) FROM platform_logs WHERE (?='' OR level=?) AND `+baseWhere+` GROUP BY area`,
-		areaArgs...)
-	if err != nil {
-		http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
-		return
-	}
-	for areaRows.Next() {
-		var name string
-		var n int
-		if err := areaRows.Scan(&name, &n); err != nil {
-			areaRows.Close()
-			http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
-			return
-		}
-		counts.Areas[name] = n
-	}
-	if err := areaRows.Err(); err != nil {
-		areaRows.Close()
-		http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
-		return
-	}
-	areaRows.Close()
-
-	// Exact total for the current full filter (area + level + time + keyword).
-	total := 0
-	if area == "" && level == "" {
-		total = counts.All
-	} else if area == "" {
-		total = counts.Levels[level]
-	} else if level == "" {
-		total = counts.Areas[area]
-	} else {
-		total = counts.Areas[area]
-	}
-
-	totalPages := (total + pageSize - 1) / pageSize
-	if totalPages < 1 {
-		totalPages = 1
-	}
-	if page > totalPages {
-		page = totalPages
-	}
-	offset := (page - 1) * pageSize
-
-	events := []platformEvent{}
-	if total > 0 {
-		queryArgs := append([]any{area, area, level, level}, baseArgs...)
-		queryArgs = append(queryArgs, pageSize, offset)
-		rows, err := a.db.QueryContext(r.Context(), `SELECT id,time,area,level,action,session,message,retry_at
- FROM platform_logs WHERE (?='' OR area=?) AND (?='' OR level=?) AND `+baseWhere+`
- ORDER BY id DESC LIMIT ? OFFSET ?`, queryArgs...)
-		if err != nil {
-			http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
-			return
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var event platformEvent
-			if err := rows.Scan(&event.ID, &event.Time, &event.Area, &event.Level, &event.Action, &event.SessionID, &event.Message, &event.RetryAt); err != nil {
-				http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
-				return
+	matched := events[:0]
+	for _, event := range events {
+		if !fromBound.IsZero() || !toBound.IsZero() {
+			at, err := time.Parse(time.RFC3339Nano, event.Time)
+			if err != nil || at.Before(fromBound) || (!toBound.IsZero() && !at.Before(toBound)) {
+				continue
 			}
-			events = append(events, event)
 		}
-		if rows.Err() != nil {
-			http.Error(w, "无法读取平台日志", http.StatusInternalServerError)
-			return
+		if !event.matchesKeyword(keyword) {
+			continue
+		}
+		counts.All++
+		areaMatch := area == "" || area == event.Area
+		levelMatch := level == "" || level == event.Level
+		if areaMatch {
+			counts.Levels[event.Level]++
+		}
+		if levelMatch {
+			counts.Areas[event.Area]++
+		}
+		if areaMatch && levelMatch {
+			matched = append(matched, event)
 		}
 	}
+	total := len(matched)
+	page = min(page, max(1, (total+pageSize-1)/pageSize))
+	offset := (page - 1) * pageSize
+	events = matched[offset:min(offset+pageSize, total)]
 
 	jsonReply(w, platformLogsResponse{
 		Events:   events,
