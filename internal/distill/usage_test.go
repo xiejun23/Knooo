@@ -73,14 +73,15 @@ func TestUsageEmittedOncePerGenerationAttempt(t *testing.T) {
 	config := Config{Provider: "gateway", BaseURL: "http://localhost:12345/v1", Model: "alias", OnUsage: func(u Usage) { attempts = append(attempts, u) }}
 	response := `{"model":"served","usage":{"prompt_tokens":21,"completion_tokens":1},"choices":[{"finish_reason":"length"}]}`
 	for _, tt := range []struct {
-		name   string
-		status int
-		body   string
-		known  bool
+		name     string
+		status   int
+		body     string
+		recorded bool
 	}{
 		{"truncated completion", 200, response, true},
 		{"billed error response", 429, response, true},
 		{"connection failure", 0, "", false},
+		{"unbilled error response", 500, `{"error":"internal"}`, false},
 		{"malformed response", 200, "{", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -94,11 +95,17 @@ func TestUsageEmittedOncePerGenerationAttempt(t *testing.T) {
 			if _, err := requestText(context.Background(), config, "system", "input", 256, transport); err == nil {
 				t.Fatal("expected generation error")
 			}
+			if !tt.recorded {
+				if len(attempts) != before {
+					t.Fatalf("failed/unmetered attempt should not be recorded: got %+v", attempts[before:])
+				}
+				return
+			}
 			if len(attempts) != before+1 {
 				t.Fatalf("attempts=%d want %d", len(attempts), before+1)
 			}
 			got := attempts[before]
-			if got.Known != tt.known || (tt.known && (got.Total != 22 || got.Model != "served")) || (!tt.known && got.Model != "alias") {
+			if !got.Known || got.Total != 22 || got.Model != "served" {
 				t.Fatalf("attempt = %+v", got)
 			}
 		})

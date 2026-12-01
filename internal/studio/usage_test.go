@@ -63,9 +63,9 @@ func TestUsageTrendMatchesLedger(t *testing.T) {
 	defer a.Close()
 	today := time.Now()
 	midnight := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, today.Location())
-	add := func(at time.Time, total any) {
+	add := func(at time.Time, total any, reported any) {
 		t.Helper()
-		if _, err := a.db.Exec(insertUsage, at.Unix(), "a", "A", "m", false, 0, 0, 0, 0, total, nil, nil); err != nil {
+		if _, err := a.db.Exec(insertUsage, at.Unix(), "a", "A", "m", false, 0, 0, 0, 0, total, reported, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -81,18 +81,20 @@ func TestUsageTrendMatchesLedger(t *testing.T) {
 	if got := trend("0"); len(got) != 0 {
 		t.Fatalf("empty ledger: %+v", got)
 	}
-	add(midnight, 0)
-	add(midnight.Add(time.Hour), 9)
-	add(midnight.Add(time.Hour), nil)
-	add(midnight.Add(2*time.Hour), nil)
+	// Empty failed requests (no tokens, no cost) are ignored.
+	add(midnight.Add(3*time.Hour), nil, nil)
+	add(midnight, 0, nil)
+	add(midnight.Add(time.Hour), 9, nil)
+	add(midnight.Add(time.Hour), nil, 0.01)
+	add(midnight.Add(2*time.Hour), nil, 0.02)
 	if got := trend("1"); len(got) != int(midnight.AddDate(0, 0, 1).Sub(midnight).Hours()) ||
 		got[0].Requests != 1 || got[0].TotalCount != 1 || got[0].Total != 0 ||
 		got[1].Total != 9 || got[1].Requests != 2 || got[1].TotalCount != 1 ||
 		got[2].Requests != 1 || got[2].TotalCount != 0 || got[3].Requests != 0 {
 		t.Fatalf("unexpected hourly coverage: %+v", got)
 	}
-	add(midnight.AddDate(0, 0, -2).Add(-time.Second), 11)
-	add(midnight, 800)
+	add(midnight.AddDate(0, 0, -2).Add(-time.Second), 11, nil)
+	add(midnight, 800, nil)
 	if _, err := a.db.Exec(`UPDATE model_usage SET external_id='imported' WHERE total=800`); err != nil {
 		t.Fatal(err)
 	}
@@ -106,11 +108,11 @@ func TestUsageTrendMatchesLedger(t *testing.T) {
 			t.Fatalf("days=%s: %+v", tc.days, got)
 		}
 	}
-	add(time.Date(midnight.Year(), midnight.Month()-2, 1, 0, 0, 0, 0, midnight.Location()), 7)
+	add(time.Date(midnight.Year(), midnight.Month()-2, 1, 0, 0, 0, 0, midnight.Location()), 7, nil)
 	if got := trend("0"); len(got) != 3 || got[0].Total != 7 || got[2].Requests < 4 {
 		t.Fatalf("monthly trend: %+v", got)
 	}
-	add(midnight.AddDate(-3, 0, 0), 15)
+	add(midnight.AddDate(-3, 0, 0), 15, nil)
 	if got := trend("0"); len(got) != 4 || got[0].Total != 15 {
 		t.Fatalf("yearly trend: %+v", got)
 	}
@@ -219,7 +221,7 @@ func TestUsageCalendarWindowsAndParallelRequests(t *testing.T) {
 	now := time.Now()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	for _, date := range []time.Time{today.Add(-time.Second), today.AddDate(0, 0, -6), today.AddDate(0, 0, -6).Add(-time.Second), today.AddDate(0, 0, -30)} {
-		if _, err := a.db.Exec(insertUsage, date.Unix(), "a", "A", "m", false, 0, 0, 0, 0, nil, nil, nil); err != nil {
+		if _, err := a.db.Exec(insertUsage, date.Unix(), "a", "A", "m", false, 0, 0, 0, 0, 0, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -361,5 +363,97 @@ func TestUsageAutomaticPricesForExistingLedger(t *testing.T) {
 		if row.ConnectionID == id && (row.Reference == nil || row.Reference.Currency != "CNY" || row.Unknown != 1) {
 			t.Fatalf("reset: %+v", row)
 		}
+	}
+}
+
+func TestUsageMultiProviderPricingAndMatching(t *testing.T) {
+	for _, tc := range []struct {
+		name, base, model, currency, source string
+		input, output, read                 int64
+		want                                float64
+	}{
+		{"dashscope CN", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus-2025-07-28", "CNY", "百炼官方参考价", 1000000, 500000, 0, 1.8},
+		{"dashscope intl", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen/qwen-plus", "USD", "模型公开参考价", 1000000, 0, 0, 0.4},
+		{"zhipu CN", "https://open.bigmodel.cn/api/paas/v4", "glm-4.5", "CNY", "智谱官方参考价", 1000000, 100000, 0, 4.4},
+		{"zhipu relay alias", "", "z-ai/glm-4.5-air", "USD", "模型公开参考价", 1000000, 0, 0, 0.2},
+		{"deepseek CN", "https://api.deepseek.com", "deepseek-chat", "CNY", "DeepSeek 国内价", 1000000, 1000000, 500000, 5.1},
+		{"siliconflow prefixed", "https://api.siliconflow.cn/v1", "Pro/deepseek-ai/DeepSeek-V3", "CNY", "国内公开参考价", 1000000, 0, 0, 2.0},
+		{"kimi CN", "https://api.moonshot.cn/v1", "kimi-k2-0905-preview", "CNY", "Kimi 国内参考价", 1000000, 0, 0, 4.0},
+		{"grok relay", "", "x-ai/grok-4-fast", "USD", "模型公开参考价", 1000000, 1000000, 0, 0.7},
+		{"mistral latest", "", "mistralai/mistral-large-latest", "USD", "模型公开参考价", 1000000, 0, 0, 2.0},
+		{"free suffix", "", "deepseek/deepseek-r1:free", "USD", "免费模型", 1000000, 500000, 0, 0},
+		{"ollama local free", "http://127.0.0.1:11434/v1", "qwen3:8b", "CNY", "本地免费", 100000, 50000, 0, 0},
+		{"lmstudio local free", "http://localhost:1234/v1", "llama-3.3-70b", "CNY", "本地免费", 100000, 50000, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			market := pricingMarket(tc.base)
+			e, price, ok := referenceCostWithPrice(market, tc.model, tc.input, tc.output, tc.read, 0)
+			if !ok || e.Currency != tc.currency || e.Source != tc.source || math.Abs(e.Amount-tc.want) > 1e-10 || price == nil {
+				t.Fatalf("got %+v (price=%+v, ok=%v), want %s %s %v", e, price, ok, tc.currency, tc.source, tc.want)
+			}
+		})
+	}
+}
+
+func TestUsageConnectionFilterTrendCostAndSettings(t *testing.T) {
+	a, err := New(nil, t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	if err := a.rememberUsageMarket("conn-cn", "dashscope-cn"); err != nil {
+		t.Fatal(err)
+	}
+	reported := 0.5
+	a.recordUsage("conn-usd", "OpenRouter", distill.Usage{Model: "openai/gpt-4o", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
+	a.recordUsage("conn-cn", "阿里云百炼", distill.Usage{Model: "qwen-plus", Known: true, Input: 1000000, Output: 0})
+
+	// Update FX settings and verify persistence
+	usageRequest(t, a, "POST", "/api/usage/settings", `{"displayCurrency":"CNY","usdToCny":7.35}`, http.StatusOK)
+	usageRequest(t, a, "POST", "/api/usage/settings", `{"displayCurrency":"EUR","usdToCny":7.2}`, http.StatusBadRequest)
+	usageRequest(t, a, "POST", "/api/usage/settings", `{"displayCurrency":"CNY","usdToCny":0}`, http.StatusBadRequest)
+
+	var payload struct {
+		Rows        []usageRow              `json:"rows"`
+		Trend       []usageTrendPoint       `json:"trend"`
+		Connections []usageConnectionOption `json:"connections"`
+		Settings    usageSettings           `json:"settings"`
+	}
+	raw := usageRequest(t, a, "GET", "/api/usage?days=7", "", http.StatusOK)
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Settings.DisplayCurrency != "CNY" || math.Abs(payload.Settings.USDToCNY-7.35) > 1e-9 {
+		t.Fatalf("unexpected settings: %+v", payload.Settings)
+	}
+	if len(payload.Connections) != 2 {
+		t.Fatalf("expected 2 connections, got %+v", payload.Connections)
+	}
+	var sumUSD, sumCNY float64
+	var costCount int64
+	for _, pt := range payload.Trend {
+		sumUSD += pt.CostUSD
+		sumCNY += pt.CostCNY
+		costCount += pt.CostCount
+	}
+	if math.Abs(sumUSD-0.5) > 1e-9 || math.Abs(sumCNY-0.8) > 1e-9 || costCount != 2 {
+		t.Fatalf("unexpected trend cost totals: usd=%v cny=%v count=%d", sumUSD, sumCNY, costCount)
+	}
+
+	// Filter by single connection
+	rawFiltered := usageRequest(t, a, "GET", "/api/usage?days=7&connectionId=conn-cn", "", http.StatusOK)
+	var filtered struct {
+		Rows        []usageRow              `json:"rows"`
+		Connections []usageConnectionOption `json:"connections"`
+	}
+	if err := json.Unmarshal(rawFiltered, &filtered); err != nil {
+		t.Fatal(err)
+	}
+	if len(filtered.Rows) != 1 || filtered.Rows[0].ConnectionID != "conn-cn" || filtered.Rows[0].ReferencePrice == nil || filtered.Rows[0].ReferencePrice.Currency != "CNY" {
+		t.Fatalf("unexpected filtered rows: %+v", filtered.Rows)
+	}
+	if len(filtered.Connections) != 2 {
+		t.Fatalf("connections list should remain unfiltered for dropdown: %+v", filtered.Connections)
 	}
 }

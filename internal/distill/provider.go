@@ -117,7 +117,13 @@ func requestText(ctx context.Context, config Config, instruction, input string, 
 	var observe func([]byte)
 	if config.OnUsage != nil {
 		observe = func(data []byte) {
+			if len(data) == 0 {
+				return
+			}
 			usage := responseUsage(provider, base, model, data)
+			if !usage.Known && !usage.TotalKnown && usage.ReportedUSD == nil {
+				return
+			}
 			usage.CatalogUSD = config.MagpiePrices.responseEstimate(model, usage)
 			config.OnUsage(usage)
 		}
