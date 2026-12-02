@@ -82,22 +82,26 @@ func (a *app) searchHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.ensureSessionIndex()
+	var eligible []sessions.Session
 	for _, session := range a.sessionsSnapshot() {
-		if r.Context().Err() != nil {
-			return
+		if session.MatchesAgent(args["agent"]...) {
+			eligible = append(eligible, session)
 		}
-		if !session.MatchesAgent(args["agent"]...) {
-			continue
+	}
+	err := sessions.MatchSessions(r.Context(), eligible, query, 1, func(session sessions.Session, m sessions.Message, folded string) bool {
+		snippet := snippetAt(m.Text, folded, strings.Index(folded, query))
+		if snippet != "" {
+			result[session.ID] = match{SessionID: session.ID, MessageID: m.ID, Snippet: snippet}
 		}
-		for _, m := range session.Messages {
-			if r.Context().Err() != nil {
-				return
-			}
-			if snippet := textSnippet(m.Text, query); snippet != "" {
-				result[session.ID] = match{SessionID: session.ID, MessageID: m.ID, Snippet: snippet}
-				break
-			}
+		return false
+	})
+	if err != nil {
+		if r.Context().Err() == nil {
+			http.Error(w, "无法搜索会话正文", http.StatusInternalServerError)
 		}
+		return
+	}
+	for _, session := range eligible {
 		if _, found := result[session.ID]; !found && matchesSessionMetadata(session, query) {
 			result[session.ID] = match{SessionID: session.ID}
 		}

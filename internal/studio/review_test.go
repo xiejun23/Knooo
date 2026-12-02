@@ -500,11 +500,16 @@ func reviewTestGateway(t *testing.T, batches []reviewTestBatch) (*httptest.Serve
 				return
 			}
 			var body struct{ Messages []struct{ Content string } }
-			var messages []distill.Input
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Messages) != 2 ||
-				json.Unmarshal([]byte(body.Messages[1].Content), &messages) != nil {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Messages) != 2 {
 				t.Errorf("invalid request body: %+v (%v)", body, err)
 				http.Error(w, "invalid body", http.StatusBadRequest)
+				return
+			}
+			transcript, _, _ := strings.Cut(body.Messages[1].Content, "\n\nKnooo 校验未通过，")
+			var messages []distill.Input
+			if err := json.Unmarshal([]byte(transcript), &messages); err != nil {
+				t.Errorf("invalid review transcript: %v", err)
+				http.Error(w, "invalid transcript", http.StatusBadRequest)
 				return
 			}
 			batch := batches[index]

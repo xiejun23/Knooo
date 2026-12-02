@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,48 @@ import (
 
 	"github.com/xiejun23/Knooo/internal/sessions"
 )
+
+func TestSearchAndEvidenceLoadArchivedTranscript(t *testing.T) {
+	isolateSessionEnvironment(t)
+	home := t.TempDir()
+	dir := filepath.Join(home, ".codex", "sessions")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("../sessions/testdata/codex.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = []byte(strings.ReplaceAll(string(raw), "2026-01-01", "2001-01-01"))
+	if err := os.WriteFile(filepath.Join(dir, "rollout-archive.jsonl"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(sessions.New(home), t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	var found searchPage
+	search := reviewTestRequest(t, a, http.MethodGet, "/api/search?q=sample&page=1", "")
+	if err := json.Unmarshal([]byte(search), &found); err != nil || len(found.Hits) != 1 || len(found.Hits[0].Matches) != 2 {
+		t.Fatalf("search did not return both historical matches: %s (%v)", search, err)
+	}
+	m := found.Hits[0].Matches[1]
+	item, ok := a.session(m.SessionID)
+	if !ok || item.MessageCount() != 2 || item.Messages != nil {
+		t.Fatal("archive retained the historical transcript in the session index")
+	}
+	query := url.Values{"id": {m.SessionID}, "anchor": {m.MessageID}, "evidenceVersion": {m.EvidenceVersion}}
+	var detail struct {
+		Session     sessions.Session
+		StaleAnchor bool
+	}
+	response := reviewTestRequest(t, a, http.MethodGet, "/api/session?"+query.Encode(), "")
+	if err := json.Unmarshal([]byte(response), &detail); err != nil || detail.StaleAnchor ||
+		len(detail.Session.Messages) != 2 || detail.Session.Messages[1].ID != m.MessageID {
+		t.Fatalf("historical evidence no longer resolves to the original message: %s (%v)", response, err)
+	}
+}
 
 func TestSearchRefreshesStaleSessionIndex(t *testing.T) {
 	isolateSessionEnvironment(t)

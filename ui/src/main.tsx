@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChartNoAxesColumnIncreasing, CalendarDays, Check, Cpu, History, Settings, ChevronDown, ChevronRight, CircleHelp, Copy, FileStack, FileText, Folder, FolderGit2, LayoutList, ListChecks, ListTree, MessagesSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Pin, Plus, RefreshCw, ScanText, Search, SlidersHorizontal, SquareTerminal, X } from 'lucide-react';
 import { ModelPicker, SettingsWorkspace, type Connections, type Profile } from './models';
 import { PanelGrip } from './panels';
@@ -21,7 +21,8 @@ type Topic = { title: string; problem: string; approach?:string; outcome: string
 type ReviewEntry = { session:Session; state:'ready'|'queued'|'running'|'cooldown'|'skipped'|'error'|'disabled'; topics?:Topic[]; autoReviewAt?:string };
 type RetryReview = (id:string, incremental:boolean)=>Promise<void>;
 type Review = { connectionId:string; error?:string; settingsError?:boolean; entries:ReviewEntry[] };
-type Detail = { session: Session; topics: Topic[] | null; generated: boolean; staleAnchor?:boolean };
+type Detail = { session: Session; topics: Topic[] | null; generated: boolean; messageCount:number };
+type TranscriptWindow = { session:Session; start:number; total:number; revision:string; staleAnchor:boolean };
 type DistillPlan = { inputBudget:number; outputBudget:number; totalOutputBudget?:number; thinkingBudget?:number; estimatedInput:number; included:number; total:number; shortened:boolean; confirmation:string };
 type Match = { sessionId: string; messageId: string; snippet: string; evidenceVersion?:string };
 type Hit = AgentSource & { sessionId: string; project: string; topic: Topic; matches: Match[]; moreMatches?:string[] };
@@ -30,10 +31,12 @@ type SearchMatchPage = { matches:Match[]; hasMore:boolean };
 type Note = { id: number; sessionId: string; topic: Topic };
 type ReaderFocus = {id:string;anchor?:string;tab:'topic'|'raw';evidenceVersion?:string};
 type OpenSession = (id:string,anchor?:string,tab?:ReaderFocus['tab'],evidenceVersion?:string)=>void;
-type ScanEnvironment = Location & { home?:string; state:string };
-type ScanRoot = Location & AgentSource & { directory:string; state:string; sessions:number };
-type Coverage = { environments:ScanEnvironment[]; roots:ScanRoot[] };
+type ScanEnvironment = Location & { home?:string; state:string; lastSuccessfulScan?:string };
+type ScanRoot = Location & AgentSource & { directory:string; state:string; sessions:number; configured?:boolean };
+type Coverage = { environments:ScanEnvironment[]; roots:ScanRoot[]; archiveIncomplete?:boolean; lastSuccessfulScan?:string };
 type Listing = { sessions: Session[]; warnings: string[] | null; coverage?:Coverage };
+type ScanPhase = 'idle' | 'discovering' | 'reading' | 'indexing' | 'saving';
+type ScanProgress = { phase:ScanPhase; completed:number; total:number };
 
 const launchToken = new URLSearchParams(location.hash.slice(1)).get('open');
 if (launchToken) {
@@ -74,6 +77,43 @@ async function request(path: string, data?: unknown, signal?: AbortSignal): Prom
 
 async function api<T>(path: string, data?: unknown, signal?: AbortSignal): Promise<T> {
  return (await request(path, data, signal)).json();
+}
+
+const scanPhaseLabels: Record<ScanPhase, string> = {
+ idle:'正在准备会话',
+ discovering:'正在查找会话来源',
+ reading:'正在扫描会话文件',
+ indexing:'正在建立历史索引',
+ saving:'正在保存会话索引',
+};
+
+function ScanActivity() {
+ const [progress, setProgress] = useState<ScanProgress>();
+ useEffect(() => {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  async function poll() {
+   try {
+    const next = await api<ScanProgress>('scan-progress', undefined, controller.signal);
+    if (!controller.signal.aborted) setProgress(next);
+   } catch {
+    // The session request still reports errors if the progress request fails.
+   } finally {
+    if (!controller.signal.aborted) timer = setTimeout(poll, 500);
+   }
+  }
+  void poll();
+  return () => { controller.abort(); clearTimeout(timer); };
+ }, []);
+ const label = scanPhaseLabels[progress?.phase ?? 'idle'] ?? scanPhaseLabels.idle;
+ const measured = progress && progress.total > 0 && (progress.phase === 'reading' || progress.phase === 'indexing');
+ return <div className="scan-activity">
+  <div className="scan-activity-line">
+   <strong role="status">{label}</strong>
+   {measured && <span aria-hidden="true">{progress.completed.toLocaleString('zh-CN')} / {progress.total.toLocaleString('zh-CN')}</span>}
+  </div>
+  {measured && <progress aria-label={label} max={progress.total} value={progress.completed}/>}
+ </div>;
 }
 
 function readWindowPin(response: unknown) {
@@ -134,6 +174,7 @@ function App() {
  const [model,setModel] = useState('');
  const [refreshing, setRefreshing] = useState(false);
  const [loadingListing, setLoadingListing] = useState(true);
+ const [automaticRefreshFailed, setAutomaticRefreshFailed] = useState(false);
  const [ready, setReady] = useState(false);
  const [error, setError] = useState('');
  const [notice, setNotice] = useState('');
@@ -246,6 +287,7 @@ function App() {
   if (seq > listingApplied.current) {
    listingApplied.current = seq;
    setListing(next);
+   setAutomaticRefreshFailed(false);
    setReady(true);
   }
   return next;
@@ -311,7 +353,7 @@ function App() {
      await loadListing();
     }
    } catch {
-    // Keep the visible history until the next incremental scan succeeds.
+    if (active) setAutomaticRefreshFailed(true);
    } finally {
     if (active) timer=setTimeout(poll,15000);
    }
@@ -354,10 +396,23 @@ function App() {
   document.addEventListener('keydown',shortcut);
   return () => document.removeEventListener('keydown',shortcut);
  },[]);
- function search(e:FormEvent) { e.preventDefault();if (!query.trim()) return;setSearched(query.trim());setSearchPosition({scope:'',page:1});navigate('search'); }
+ function startSearch(value:string) {
+  const term = value.trim();
+  if (!term) return;
+  setQuery(term);
+  setSearched(term);
+  setSearchPosition({scope:'',page:1});
+  navigate('search');
+ }
+ function search(e:FormEvent) { e.preventDefault(); startSearch(query); }
  const filter = <div className="filters"><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/><label className="select"><Folder size={16}/><select aria-label="项目" title={selectedProject ? projectOrigin(selectedProject) : '全部项目'} value={selectedProject ? project : ''} onChange={e=>setProject(e.target.value)}><option value="">全部项目</option>{projects.map(([key,session])=><option key={key} value={key}>{session.project} · {projectOrigin(session)}</option>)}</select><ChevronDown size={13}/></label></div>;
  const scanning = refreshing || loadingListing;
- const refreshAction = about?.demo ? undefined : <button className="button secondary" disabled={scanning} onClick={()=>void refresh()}>{refreshing && ready ? <EagleMark flying/> : <RefreshCw size={16}/>} {scanning ? '正在发现会话' : '刷新会话'}</button>;
+ const scanActive = scanning && about?.demo !== true;
+ const refreshAction = about?.demo ? undefined : <button className="button secondary" disabled={scanning} onClick={()=>void refresh()}><RefreshCw size={16}/> 刷新会话</button>;
+ const scanNotice = scanActive ? <ScanActivity/> : listing.coverage?.archiveIncomplete ? <div className="feedback scan-warning">
+  <span role="status">历史索引未完成。会话可以正常浏览。</span>
+  <button type="button" className="button secondary" onClick={()=>void refresh()}>重试索引</button>
+ </div> : null;
  return <div className={`shell ${showReader ? 'with-reader' : ''} ${navCollapsed ? 'nav-compact' : ''}`} style={{gridTemplateColumns:narrow ? undefined : `${displayLeft}px minmax(0,1fr)${showReader ? ` ${displayRight}px` : ''}`}}>
   <aside className="rail" id="navigation" aria-label="主导航">
    {!nativeTitleBar && <button className="brand" aria-label="Knooo 首页" title="Knooo" onClick={()=>navigate('review')}>
@@ -396,18 +451,22 @@ function App() {
    <main className="workspace" id="workspace" data-page={page}>
     {error && <div className="feedback error" role="alert">{error}<button className="icon-button" aria-label="收起提示" onClick={()=>setError('')}><X size={16}/></button></div>}
     {notice && <div className="feedback" role="status"><Check size={16}/>{notice}<button className="icon-button" aria-label="收起提示" onClick={()=>setNotice('')}><X size={16}/></button></div>}
+    {scanActive && page !== 'review' && page !== 'sessions' && scanNotice}
     {page==='review' && <>
      <div className="intro"><div><div className="date-line"><CalendarDays size={15}/>{formatDay(new Date())}</div><h1>工作回顾</h1><p>按项目查看各次会话处理了哪些问题、采取了什么做法，以及结果如何。</p></div>{refreshAction}</div>
      <div className="review-controls"><ReviewDates range={reviewRange} onChange={setReviewRange}/><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/></div>
+     {scanNotice}
      {review ? <WorkReview review={review} selected={reviewProjects} onSelect={setReviewProjects}
       collapsed={collapsedReviewProjects} onCollapse={setCollapsedReviewProjects}
       demo={about?.demo===true} onSettings={()=>openSettings('providers')} onLogs={()=>navigate('logs',true)}
-      onBrowse={()=>navigate('sessions')} onSearch={()=>{navigate('search');searchBox.current?.focus();}}
-      onRetry={retryReviewSession} onSaveNote={saveReviewNote} open={open}/> : !error && <EagleLoading label="正在读取工作回顾"/>}
+      onBrowse={()=>navigate('sessions')} onSearch={startSearch}
+      onRetry={retryReviewSession} onSaveNote={saveReviewNote} open={open}/> : !error && !scanActive && <EagleLoading label="正在读取工作回顾"/>}
     </>}
     {page==='sessions' && <>
      <Heading title="会话" description={about?.demo ? '示例会话 · 按项目浏览 Agent 历史。' : '自动发现本机 Agent 的会话记录。'} action={refreshAction}/>
-     <SessionLibrary listing={listing} scanning={scanning} selected={focus?.id} open={(id,anchor)=>open(id,anchor,'raw')} reload={loadListing} onError={fail} onNotice={setNotice}/>
+     <SessionLibrary listing={listing} scanning={scanning} scanNotice={scanNotice}
+      freshness={about?.demo !== true && listing.coverage ? <ScanFreshness coverage={listing.coverage} refreshFailed={automaticRefreshFailed} scanning={scanning} onRefresh={()=>void refresh()}/> : null}
+      selected={focus?.id} open={(id,anchor)=>open(id,anchor,'raw')} reload={loadListing} onError={fail} onNotice={setNotice}/>
     </>}
     {page==='search' && <>
      <Heading title="搜索" description="查找会话原文、标题或来源路径。" action={refreshAction}/>
@@ -625,10 +684,30 @@ function ReviewSessionBlock({entry,collapsed,onToggle,focusedMode,statusFilter,s
  </article>;
 }
 
+function LocalSearchOnboarding({onSearch,onBrowse,onSettings}:{
+ onSearch:(query:string)=>void;onBrowse:()=>void;onSettings:()=>void;
+}) {
+ const [term, setTerm] = useState('');
+ return <section className="review-onboarding" aria-labelledby="local-search-title">
+  <div>
+   <h2 id="local-search-title">搜索本机会话</h2>
+   <p>输入关键词查找原文。搜索无需配置模型。</p>
+  </div>
+  <form className="onboarding-search" onSubmit={event=>{event.preventDefault();onSearch(term);}}>
+   <label className="onboarding-search-input"><Search size={16}/><input type="search" aria-label="搜索本机会话" placeholder="输入关键词、错误码或文件路径" value={term} onChange={event=>setTerm(event.target.value)}/></label>
+   <button type="submit" className="button primary" disabled={!term.trim()}>搜索</button>
+  </form>
+  <div className="settings-actions">
+   <button type="button" className="button secondary" onClick={onBrowse}>浏览会话</button>
+   <button type="button" className="button text-button" onClick={onSettings}>设置自动回顾 <ArrowRight size={15}/></button>
+  </div>
+ </section>;
+}
+
 function WorkReview({review,selected,onSelect,collapsed,onCollapse,demo,onSettings,onLogs,onBrowse,onSearch,onRetry,onSaveNote,open}: {
  review:Review; selected:Map<string,Session>; onSelect:(next:Map<string,Session>)=>void;
  collapsed:Set<string>; onCollapse:(next:Set<string>)=>void;
- demo:boolean; onSettings:()=>void; onLogs:()=>void; onBrowse:()=>void; onSearch:()=>void;
+ demo:boolean; onSettings:()=>void; onLogs:()=>void; onBrowse:()=>void; onSearch:(query:string)=>void;
  onRetry:RetryReview;
  onSaveNote:(sessionId:string,topic:Topic)=>Promise<void>;
  open:OpenSession;
@@ -705,14 +784,7 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,demo,onSettin
  }
 
  return <>
-  {!demo && !review.connectionId && <div className="feedback review-onboarding">
-   <span>可直接浏览或搜索本机会话。设置默认模型后，Knooo 会自动提炼工作回顾。</span>
-   <div className="settings-actions">
-    <button className="button secondary" onClick={onBrowse}>浏览会话</button>
-    <button className="button secondary" onClick={onSearch}>搜索原文</button>
-    <button className="button secondary" onClick={onSettings}>设置默认模型 <ArrowRight size={15}/></button>
-   </div>
-  </div>}
+  {!demo && !review.connectionId && <LocalSearchOnboarding onSearch={onSearch} onBrowse={onBrowse} onSettings={onSettings}/>}
   {review.error && <div className="feedback error" role="alert"><span>{review.error}</span><div className="filters">
    <button className="button secondary" onClick={onLogs}>查看回顾日志</button>
    {review.settingsError && <button className="button secondary" onClick={onSettings}>检查模型设置</button>}
@@ -869,9 +941,38 @@ const scanLabels:Record<string,string> = {
  scanned:'已扫描', missing:'目录不存在', partial:'部分读取', unavailable:'无法读取', stopped:'未运行，未扫描', empty:'未发现发行版',
 };
 
+function sourceNeedsAttention(root:ScanRoot) {
+ return root.state==='partial' || root.state==='unavailable' || root.state==='missing' && root.configured;
+}
+
+function ScanFreshness({coverage,refreshFailed,scanning,onRefresh}:{
+ coverage:Coverage;refreshFailed:boolean;scanning:boolean;onRefresh:()=>void;
+}) {
+ const unavailable = coverage.environments.filter(env=>env.state==='stopped' || env.state==='unavailable');
+ const unavailableKeys = new Set(unavailable.map(locationKey));
+ const affected = [
+  ...unavailable.map(env=>({key:locationKey(env), label:locationLabel(env), state:env.state, path:env.home})),
+  ...coverage.roots.filter(root=>sourceNeedsAttention(root) && !unavailableKeys.has(locationKey(root)))
+   .map(root=>({key:`${root.agent}:${root.directory}`, label:`${locationLabel(root)} · ${agentName(root)}`, state:root.state, path:root.directory})),
+ ];
+ const last = coverage.lastSuccessfulScan;
+ return <section className="scan-freshness" aria-label="会话扫描状态">
+  <div className="scan-freshness-line">
+   <span>{last ? <>上次成功扫描 <time dateTime={last}>{historyTime(last)}</time></> : '本次启动暂无成功扫描'}</span>
+   {(refreshFailed || affected.length>0) && <button type="button" className="button secondary" disabled={scanning} onClick={onRefresh}>重新扫描</button>}
+  </div>
+  {refreshFailed && <p role="status">自动刷新失败，当前显示上次读取的会话。</p>}
+  {affected.length>0 && <div className="scan-freshness-issues">
+   <strong>部分来源暂未更新</strong>
+   <ul>{affected.slice(0,3).map(source=><li key={source.key} title={source.path && displayPath(source.path)}>{source.label} · {scanLabels[source.state]}</li>)}
+    {affected.length>3 && <li>另有 {affected.length-3} 个来源，展开「扫描来源」查看。</li>}
+   </ul>
+  </div>}
+ </section>;
+}
+
 function ScanCoverage({coverage,warnings}: {coverage:Coverage;warnings:string[]}) {
  const grouped = new Map(coverage.environments.map(env=>[locationKey(env),{env,roots:[] as ScanRoot[]}]));
- const indexedAgents = new Set(coverage.roots.filter(root=>root.sessions>0).map(root=>root.agent));
  for (const root of coverage.roots) {
   const key=locationKey(root);
   const group=grouped.get(key);
@@ -884,9 +985,10 @@ function ScanCoverage({coverage,warnings}: {coverage:Coverage;warnings:string[]}
    return `${locationLabel(env)} ${env.state==='scanned' ? `${count} 条` : scanLabels[env.state]}`;
   }).join(' / ')}</span></summary>
   <div className="coverage-list">{[...grouped].map(([key,{env,roots}])=><section className="coverage-environment" key={key}>
-   <h3>{locationLabel(env)} <span>{env.state==='scanned' && roots.some(r=>r.state==='partial' || r.state==='unavailable') ? '部分读取' : scanLabels[env.state]}</span></h3>
+   <h3>{locationLabel(env)} <span>{env.state==='scanned' && roots.some(sourceNeedsAttention) ? '部分读取' : scanLabels[env.state]}</span></h3>
+   {env.lastSuccessfulScan && <small className="muted">上次成功扫描 <time dateTime={env.lastSuccessfulScan}>{historyTime(env.lastSuccessfulScan)}</time></small>}
    {env.home && <code className="coverage-home" title={env.home}>{displayPath(env.home)}</code>}
-   <ul>{roots.filter(root=>root.sessions>0 || indexedAgents.has(root.agent) && (root.state==='partial' || root.state==='unavailable')).map(root=><li key={`${root.agent}:${root.directory}`}>
+   <ul>{roots.filter(root=>root.sessions>0 || sourceNeedsAttention(root)).map(root=><li key={`${root.agent}:${root.directory}`}>
     <div><AgentBadge source={root}/><span>{scanLabels[root.state]}{(root.state==='scanned' || root.state==='partial') && ` · ${root.sessions} 条会话`}</span></div>
     <code title={root.directory}>{displayPath(root.directory)}</code>
    </li>)}</ul>
@@ -925,8 +1027,8 @@ type HistoryMatches = Record<string,Match>;
 type HistoryOpen = (id:string, anchor?:string)=>void;
 type HistorySelection = {picked:Set<string>; toggle:(id:string)=>void; busy:boolean};
 
-function SessionLibrary({listing,scanning,selected,open,reload,onError,onNotice}:{
- listing:Listing;scanning:boolean;selected?:string;open:HistoryOpen;reload:()=>Promise<Listing>;onError:(error:unknown)=>void;onNotice:(message:string)=>void;
+function SessionLibrary({listing,scanning,scanNotice,freshness,selected,open,reload,onError,onNotice}:{
+ listing:Listing;scanning:boolean;scanNotice:ReactNode;freshness:ReactNode;selected?:string;open:HistoryOpen;reload:()=>Promise<Listing>;onError:(error:unknown)=>void;onNotice:(message:string)=>void;
 }) {
  const [storedAgents,setAgents]=useState(()=>(localStorage.getItem('knooo-history-agent') ?? '').split(',').filter(Boolean));
  const [location,setLocation]=useState('');
@@ -1099,8 +1201,10 @@ function SessionLibrary({listing,scanning,selected,open,reload,onError,onNotice}
    </div>
    {picking && <button className="button primary" disabled={busy || !picked.size} onClick={()=>void archivePicked()}>{busy ? <EagleMark flying/> : archived ? <ArchiveRestore size={16}/> : <Archive size={16}/>} {busy ? archived ? '正在恢复…' : '正在归档…' : `${archived ? '恢复' : '归档'}所选（${picked.size}）`}</button>}
   </div>
+  {freshness}
   {listing.coverage && <ScanCoverage coverage={listing.coverage} warnings={listing.warnings ?? []}/>}
-  {loading ? <EagleLoading label="正在发现本机会话"/> :
+  {scanNotice}
+  {loading ? !scanNotice && <EagleLoading label="正在发现本机会话"/> :
    searching ? <EagleLoading label="正在搜索会话"/> :
    searchError ? <p className="feedback error" role="alert">{searchError}</p> :
    matchCount>0 ? <SessionHistory key={`${archived}:${activeLocation}:${projectKeyToken}:${key}`} sessions={sessions} environments={listing.coverage?.environments} selected={selected} open={open} matches={matches} selection={selection} expandAll={activeProjects.size > 0}/> :
@@ -1225,6 +1329,92 @@ function HistoryBranch({session, childrenById, selected, open, matches, selectio
  </div>;
 }
 
+function useTranscriptWindow(focus:ReaderFocus, scroller:RefObject<HTMLDivElement | null>) {
+ const [snapshot, setSnapshot] = useState<{key:string;page:TranscriptWindow}>();
+ const [error, setError] = useState('');
+ const [moving, setMoving] = useState(false);
+ const [attempt, setAttempt] = useState(0);
+ const request = useRef<AbortController | null>(null);
+ const moveInProgress = useRef(false);
+ const previousScroll = useRef(0);
+ const restore = useRef<{id:string;top:number;direction:number} | null>(null);
+ const { id, tab, anchor, evidenceVersion } = focus;
+ const key = JSON.stringify([id, anchor, evidenceVersion, attempt]);
+ const page = snapshot?.key === key ? snapshot.page : undefined;
+ useEffect(() => {
+  if (tab !== 'raw') return;
+  const controller = new AbortController();
+  request.current = controller;
+  restore.current = null;
+  moveInProgress.current = false;
+  setMoving(false);
+  setError('');
+  const params = new URLSearchParams({id});
+  if (anchor) params.set('anchor', anchor);
+  if (evidenceVersion) params.set('evidenceVersion', evidenceVersion);
+  api<TranscriptWindow>(`session/messages?${params}`, undefined, controller.signal)
+   .then(next => { if (!controller.signal.aborted) setSnapshot({key,page:next}); })
+   .catch(err => { if (!controller.signal.aborted) setError(err.message); });
+  return () => { controller.abort(); request.current = null; };
+ }, [id, tab, anchor, evidenceVersion, key]);
+ useLayoutEffect(() => {
+  const element = scroller.current;
+  if (tab !== 'raw' || !page || !element) return;
+  const location = restore.current;
+  restore.current = null;
+  if (location) {
+   const message = document.getElementById(location.id);
+   if (message) {
+    element.scrollTop += message.getBoundingClientRect().top - element.getBoundingClientRect().top - location.top;
+   } else {
+    element.scrollTop = location.direction > 0 ? 0 : element.scrollHeight;
+   }
+  } else {
+   element.scrollTop = 0;
+   if (anchor && !page.staleAnchor) document.getElementById(`message-${anchor}`)?.scrollIntoView({block:'nearest'});
+  }
+  previousScroll.current = element.scrollTop;
+ }, [anchor, page, scroller, tab]);
+ const count = page?.session.messages?.length ?? 0;
+ const hasEarlier = !!page && page.start > 0;
+ const hasLater = !!page && page.start + count < page.total;
+ async function move(direction:number) {
+  const controller = request.current;
+  if (!page || !controller || moveInProgress.current || error || (direction < 0 ? !hasEarlier : !hasLater)) return;
+  const offset = Math.max(0, page.start + direction * Math.max(1, Math.floor(count / 2)));
+  const params = new URLSearchParams({id, offset:String(offset), revision:page.revision});
+  moveInProgress.current = true;
+  setMoving(true);
+  try {
+   const next = await api<TranscriptWindow>(`session/messages?${params}`, undefined, controller.signal);
+   if (controller.signal.aborted) return;
+   const element = scroller.current;
+   if (element) {
+    const top = element.getBoundingClientRect().top;
+    const visible = Array.from(element.querySelectorAll('article.message')).find(message => message.getBoundingClientRect().bottom > top);
+    restore.current = {id:visible?.id ?? '', top:visible ? visible.getBoundingClientRect().top - top : 0, direction};
+   }
+   setSnapshot({key,page:{...next,staleAnchor:page.staleAnchor}});
+  } catch (err) {
+   if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '无法读取会话原文');
+  } finally {
+   if (!controller.signal.aborted) {
+    moveInProgress.current = false;
+    setMoving(false);
+   }
+  }
+ }
+ function onScroll() {
+  const element = scroller.current;
+  if (!element) return;
+  const delta = element.scrollTop - previousScroll.current;
+  previousScroll.current = element.scrollTop;
+  if (delta < 0 && element.scrollTop < 60) void move(-1);
+  if (delta > 0 && element.scrollHeight - element.clientHeight - element.scrollTop < 100) void move(1);
+ }
+ return {page, error, count, hasEarlier, hasLater, moving, move, onScroll, retry:()=>setAttempt(n=>n+1)};
+}
+
 function Reader({focus,setFocus,collapsed,close,profile,model,modelPicker,panelGrip,demo,childrenSessions,parent,open}: {
  focus:ReaderFocus;setFocus:(f:ReaderFocus)=>void;collapsed:boolean;close:()=>void;profile?:Profile;model:string;
  modelPicker:(disabled:boolean)=>ReactNode;panelGrip:ReactNode;demo:boolean;childrenSessions:Session[];parent?:Session;
@@ -1237,26 +1427,20 @@ function Reader({focus,setFocus,collapsed,close,profile,model,modelPicker,panelG
  const [saving,setSaving]=useState<string>();
  const [confirm,setConfirm]=useState<DistillPlan>();
  const scroller=useRef<HTMLDivElement>(null);
- const [checkedReference,setCheckedReference] = useState('');
- const reference = focus.evidenceVersion && focus.anchor ? `${focus.anchor}:${focus.evidenceVersion}` : '';
+ const transcript = useTranscriptWindow(focus, scroller);
  useEffect(()=>{
+  if (focus.tab !== 'topic') return;
   const controller = new AbortController();
-  const params = new URLSearchParams({id:focus.id});
-  if (focus.anchor && focus.evidenceVersion) {
-   params.set('anchor',focus.anchor);
-   params.set('evidenceVersion',focus.evidenceVersion);
-  }
+  setError('');
+  const params = new URLSearchParams({id:focus.id,view:'topics'});
   api<Detail>(`session?${params}`,undefined,controller.signal)
-   .then(next=>{if(!controller.signal.aborted) {setDetail(next);setCheckedReference(reference);}})
+   .then(next=>{if(!controller.signal.aborted) setDetail(next);})
    .catch(err=>{if(!controller.signal.aborted) setError(err.message);});
   return ()=>controller.abort();
- },[focus.id,focus.anchor,focus.evidenceVersion,reference]);
- const checked = !reference || reference===checkedReference;
- const activeAnchor = checked && (!reference || !detail?.staleAnchor) ? focus.anchor : undefined;
+ },[focus.id,focus.tab]);
  useEffect(()=>{
-  if (focus.tab==='raw' && activeAnchor && detail) document.getElementById(`message-${activeAnchor}`)?.scrollIntoView({block:'nearest'});
-  else if (scroller.current) scroller.current.scrollTop=0;
- },[focus.tab,activeAnchor,detail]);
+  if (focus.tab==='topic' && scroller.current) scroller.current.scrollTop=0;
+ },[focus.tab,detail]);
  useEffect(()=>{setConfirm(undefined);},[profile?.id,model]);
  function distillRequest() {
   return {id:focus.id,connectionId:demo ? '' : profile?.id,model:demo ? '' : model.trim()};
@@ -1276,14 +1460,32 @@ function Reader({focus,setFocus,collapsed,close,profile,model,modelPicker,panelG
   try{await api('notes',{sessionId:focus.id,topic});setSaved(previous=>[...previous,topic.title]);}
   catch(e){setError((e as Error).message);} finally {setSaving(undefined);}
  }
- const size=detail?.session.messages?.length ?? 0;
- return <aside data-collapsed={collapsed} className="reader" id="session-reader" aria-label="会话阅读器">{panelGrip}<div className="reader-top"><span><MessagesSquare size={17}/> 会话阅读器</span><button className="icon-button" onClick={close} aria-label="收起会话阅读器" title="收起阅读器"><PanelRightClose size={18}/></button></div>{detail && <><div className="reader-intro"><div className="result-source"><AgentBadge source={detail.session}/><span>{detail.session.project}</span><span>{locationLabel(detail.session)}</span></div><h2>{detail.session.title}</h2><div className="reader-meta">{size} 条消息 · {formatTime(detail.session.updated)}</div></div><div className="reader-tabs"><button aria-pressed={focus.tab==='topic'} onClick={()=>setFocus({id:focus.id,tab:'topic'})}><ScanText size={15}/> 主题</button><button aria-pressed={focus.tab==='raw'} onClick={()=>setFocus({id:focus.id,tab:'raw'})}><FileText size={15}/> 原文</button></div></>}
- <div className="reader-body" ref={scroller}>{error && <p className="feedback error" role="alert">{error}</p>}{!detail && !error && <EagleLoading label="正在读取会话"/>}{detail && <details className="source-coverage session-source" open={focus.tab==='raw'}><summary><Folder size={16}/><strong>会话来源</strong><span>{locationLabel(detail.session)}</span></summary><SessionPaths session={detail.session}/></details>}
- {detail && (focus.tab==='raw' ? <>{focus.anchor && checked && (!activeAnchor || !detail.session.messages?.some(m=>m.id===activeAnchor)) && <p className="feedback error" role="status">引用的消息已变更，可浏览当前原文。</p>}{detail.session.messages?.map(m=><article id={`message-${m.id}`} key={m.id} className={`message ${activeAnchor===m.id ? 'highlighted' : ''}`}><div><strong>{m.role==='user' ? '用户' : m.role==='assistant' ? agentName(detail.session) : m.role}</strong><span>{detail.session.agent==='antigravity' ? `步骤 ${m.line}` : `第 ${m.line} 行`} · {formatTime(m.timestamp)}</span></div><p>{m.text}</p></article>)}</>:<>{modelPicker(busy || !!confirm)}<div className="extract-bar"><span className="muted">{detail.generated ? '已保存的主题' : '本地摘录'}</span><button className="button primary" disabled={busy || !!confirm || size===0 || !!profile && (!profile.ready || !model.trim())} onClick={()=>{if(!profile || demo) void generate();else void preview();}}>{busy ? <EagleMark flying/> : <ScanText size={15}/>} {busy ? '正在处理会话…' : detail.generated ? '重新提炼' : '提炼会话'}</button></div>{confirm && <div className="confirm"><p>通过「{profile?.name}」向 <strong>{model}</strong> 发送 {confirm.included} / {confirm.total} 条消息。</p>
+ const raw = transcript.page;
+ const isRaw = focus.tab==='raw';
+ const session = isRaw ? raw?.session : detail?.session;
+ const size = isRaw ? raw?.total ?? 0 : detail?.messageCount ?? 0;
+ const issue = isRaw ? transcript.error : error;
+ const activeAnchor = raw && !raw.staleAnchor ? focus.anchor : undefined;
+ return <aside data-collapsed={collapsed} className="reader" id="session-reader" aria-label="会话阅读器">
+ {panelGrip}<div className="reader-top"><span><MessagesSquare size={17}/> 会话阅读器</span><button className="icon-button" onClick={close} aria-label="收起会话阅读器" title="收起会话阅读器"><PanelRightClose size={18}/></button></div>
+ {session && <><div className="reader-intro"><div className="result-source"><AgentBadge source={session}/><span>{session.project}</span><span>{locationLabel(session)}</span></div><h2>{session.title}</h2><div className="reader-meta">{size} 条消息 · {formatTime(session.updated)}</div></div><div className="reader-tabs"><button aria-pressed={!isRaw} onClick={()=>setFocus({id:focus.id,tab:'topic'})}><ScanText size={15}/> 主题</button><button aria-pressed={isRaw} onClick={()=>setFocus({id:focus.id,tab:'raw'})}><FileText size={15}/> 原文</button></div></>}
+ <div className="reader-body" ref={scroller} data-transcript={isRaw || undefined} onScroll={isRaw ? transcript.onScroll : undefined}>
+ {issue && <div className="feedback error"><span role="alert">{issue}</span>{isRaw && <button type="button" className="button secondary" onClick={transcript.retry}>重新加载原文</button>}</div>}
+ {!session && !issue && <EagleLoading label={isRaw ? "正在读取原文" : "正在读取会话"}/>}
+ {session && <details className="source-coverage session-source" open={isRaw}><summary><Folder size={16}/><strong>会话来源</strong><span>{locationLabel(session)}</span></summary><SessionPaths session={session}/></details>}
+ {isRaw ? raw && <>
+  {raw.staleAnchor && <p className="feedback error" role="status">引用的消息已变更，可浏览当前原文。</p>}
+  {(transcript.hasEarlier || transcript.hasLater) && <div className="reader-window">
+   <span className="muted">第 {raw.start+1}–{raw.start+transcript.count} 条</span>
+   {transcript.hasEarlier && <button className="button secondary" disabled={transcript.moving || !!issue} onClick={()=>void transcript.move(-1)}>加载上一段</button>}
+  </div>}
+  {raw.session.messages?.map(m=><article id={`message-${m.id}`} key={m.id} className={`message ${activeAnchor===m.id ? 'highlighted' : ''}`}><div><strong>{m.role==='user' ? '用户' : m.role==='assistant' ? agentName(raw.session) : m.role}</strong><span>{raw.session.agent==='antigravity' ? `步骤 ${m.line}` : `第 ${m.line} 行`} · {formatTime(m.timestamp)}</span></div><p>{m.text}</p></article>)}
+  {transcript.hasLater && <div className="reader-window"><button className="button secondary" disabled={transcript.moving || !!issue} onClick={()=>void transcript.move(1)}>{transcript.moving ? '正在读取原文…' : '加载下一段'}</button></div>}
+ </> : detail && <>{modelPicker(busy || !!confirm)}<div className="extract-bar"><span className="muted">{detail.generated ? '已保存的主题' : '本地摘录'}</span><button className="button primary" disabled={busy || !!confirm || size===0 || !!profile && (!profile.ready || !model.trim())} onClick={()=>{if(!profile || demo) void generate();else void preview();}}>{busy ? <EagleMark flying/> : <ScanText size={15}/>} {busy ? '正在处理会话…' : detail.generated ? '重新提炼' : '提炼会话'}</button></div>{confirm && <div className="confirm"><p>通过「{profile?.name}」向 <strong>{model}</strong> 发送 {confirm.included} / {confirm.total} 条消息。</p>
  <p>预计输入 {confirm.estimatedInput.toLocaleString()} / {confirm.inputBudget.toLocaleString()} token，输出最多 {(confirm.totalOutputBudget ?? confirm.outputBudget).toLocaleString()} token{confirm.thinkingBudget ? `（正文 ${confirm.outputBudget.toLocaleString()}，思考 ${confirm.thinkingBudget.toLocaleString()}）` : ''}。</p>
  {(confirm.included<confirm.total || confirm.shortened) && <p>超出预算时优先保留近期消息。{confirm.shortened && '最新长消息只发送开头和结尾。'}</p>}
  {profile?.preset==='gateway' && <p>本地网关会按其配置处理请求，可能转发给云模型供应商。</p>}
- <button className="button secondary" onClick={()=>setConfirm(undefined)}>取消</button> <button className="button primary" onClick={()=>void generate()}>发送并提炼</button></div>}{(detail.topics ?? []).map((t,i)=><section className="topic" key={`${t.title}-${i}`}><div className="status-label">{({verified:'已验证',resolved:'已解决',open:'待处理',observed:'原文摘录'} as Record<string,string>)[t.status] ?? t.status}</div><h3>{t.title}</h3>{t.problem && <p>{t.problem}</p>}{t.outcome && <p>{t.outcome}</p>}{t.lesson && <p><strong>可复用经验</strong><br/>{t.lesson}</p>}{t.exercise && <p><strong>学习练习</strong><br/>{t.exercise}</p>}{t.evidenceStale ? <p className="feedback error">原文依据已变更或需要核对，可重新提炼。</p> : <div className="topic-evidence">{(t.evidence ?? []).map((id,j)=><button key={id} className="button secondary" onClick={()=>setFocus({id:focus.id,anchor:id,tab:'raw',evidenceVersion:t.evidenceVersions?.[id]})}>查看依据 {j+1}<ArrowUpRight size={14}/></button>)}</div>}{!t.evidenceStale && t.evidence?.length>0 && <button className="button text-button" disabled={saving!==undefined || saved.includes(t.title)} onClick={()=>void save(t)}>{saving===t.title ? <EagleMark flying/> : saved.includes(t.title) ? <Check size={15}/> : <Plus size={15}/>} {saving===t.title ? '正在保存…' : saved.includes(t.title) ? '已存入知识库' : '存入知识库'}</button>}</section>)}</>)}
+ <button className="button secondary" onClick={()=>setConfirm(undefined)}>取消</button> <button className="button primary" onClick={()=>void generate()}>发送并提炼</button></div>}{(detail.topics ?? []).map((t,i)=><section className="topic" key={`${t.title}-${i}`}><div className="status-label">{({verified:'已验证',resolved:'已解决',open:'待处理',observed:'原文摘录'} as Record<string,string>)[t.status] ?? t.status}</div><h3>{t.title}</h3>{t.problem && <p>{t.problem}</p>}{t.outcome && <p>{t.outcome}</p>}{t.lesson && <p><strong>可复用经验</strong><br/>{t.lesson}</p>}{t.exercise && <p><strong>学习练习</strong><br/>{t.exercise}</p>}{t.evidenceStale ? <p className="feedback error">原文依据已变更或需要核对，可重新提炼。</p> : <div className="topic-evidence">{(t.evidence ?? []).map((id,j)=><button key={id} className="button secondary" onClick={()=>setFocus({id:focus.id,anchor:id,tab:'raw',evidenceVersion:t.evidenceVersions?.[id]})}>查看依据 {j+1}<ArrowUpRight size={14}/></button>)}</div>}{!t.evidenceStale && t.evidence?.length>0 && <button className="button text-button" disabled={saving!==undefined || saved.includes(t.title)} onClick={()=>void save(t)}>{saving===t.title ? <EagleMark flying/> : saved.includes(t.title) ? <Check size={15}/> : <Plus size={15}/>} {saving===t.title ? '正在保存…' : saved.includes(t.title) ? '已存入知识库' : '存入知识库'}</button>}</section>)}</>}
  {parent && <button className="button secondary" onClick={()=>open(parent.id)}><ArrowLeft size={15}/> 父会话</button>}{childrenSessions.length>0 && <section className="children"><h3>子会话</h3>{childrenSessions.map(s=><button key={s.id} className="evidence-link" onClick={()=>open(s.id)}><span>{s.title}</span><ChevronRight size={15}/></button>)}</section>}</div></aside>;
 }
 

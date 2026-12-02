@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +50,9 @@ func main() {
 	data := flag.String("data", "", "Application data directory")
 	tray := flag.Bool("tray", false, "Start in the Windows notification area")
 	flag.Parse()
+	if runtime.GOOS == "windows" && os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(128 << 20)
+	}
 	if *noOpen {
 		attachHeadlessConsole()
 	}

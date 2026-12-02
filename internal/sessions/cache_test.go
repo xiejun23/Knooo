@@ -82,6 +82,70 @@ func TestIncrementalRefresh(t *testing.T) {
 	}
 }
 
+func TestActivityOnlyRecordsPreserveTimesAcrossRefreshes(t *testing.T) {
+	store, home := isolatedStore(t)
+	path := filepath.Join(home, ".codex", "sessions", "rollout-activity.jsonl")
+	src := source{agent: "codex", path: path}
+	event := func(timestamp string) string {
+		return `{"type":"event_msg","timestamp":"` + timestamp + `","payload":{"type":"token_count"}}`
+	}
+	const first = "2026-01-01T10:00:00Z"
+	const messageTime = "2026-01-01T10:00:01Z"
+	const tailTime = "2026-01-01T10:00:03Z"
+	const committedTime = "2026-01-01T10:00:02Z"
+	prefix := event(first) + "\n" +
+		`{"type":"event_msg","timestamp":"` + messageTime + `","payload":{"type":"user_message","message":"A message."}}` + "\n"
+	putFile(t, path, []byte(prefix+event(tailTime)))
+
+	preview := scanClean(t, store, nil)[0]
+	requireMessages(t, preview, []int{2}, "A message.")
+	cached := store.files[src]
+	if preview.Start != first || preview.Updated != tailTime || len(cached.records) != 1 {
+		t.Fatalf("unexpected preview start=%q updated=%q retained=%d", preview.Start, preview.Updated, len(cached.records))
+	}
+
+	putFile(t, path, []byte(prefix+event(committedTime)+"\n"))
+	committed := scanClean(t, store, nil)[0]
+	requireMessages(t, committed, []int{2}, "A message.")
+	if committed.Start != first || committed.Updated != committedTime || committed.Messages[0].ID != preview.Messages[0].ID {
+		t.Fatalf("rewritten tail changed the committed activity or message anchor: %+v", committed)
+	}
+}
+
+func TestRecordCacheEvictionReparsesChangedFile(t *testing.T) {
+	store, home := isolatedStore(t)
+	path := filepath.Join(home, ".codex", "sessions", "rollout-evicted.jsonl")
+	other := filepath.Join(home, ".codex", "sessions", "rollout-recent.jsonl")
+	src := source{agent: "codex", path: path}
+	recent := source{agent: "codex", path: other}
+	const first = `{"type":"event_msg","timestamp":"2026-01-01T10:00:01Z","payload":{"type":"user_message","message":"A message."}}` + "\n"
+	const second = `{"type":"event_msg","timestamp":"2026-01-01T10:00:02Z","payload":{"type":"agent_message","message":"A reply."}}` + "\n"
+	putFile(t, path, []byte(first))
+	putFile(t, other, []byte(first))
+	older := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, older, older); err != nil {
+		t.Fatal(err)
+	}
+	scanClean(t, store, nil)
+	before := store.files[src]
+	anchor := before.parsed.session.Messages[0].ID
+	limitRecordCache(store.files, cap(store.files[recent].records))
+	if before.offset != 0 || before.records != nil || store.files[recent].offset == 0 {
+		t.Fatal("record cache did not retain the most recently changed file")
+	}
+	scanClean(t, store, nil)
+	if store.files[src] != before {
+		t.Fatal("unchanged file was reparsed after dropping its prefix")
+	}
+	appendFile(t, path, second)
+	scanClean(t, store, nil)
+	after := store.files[src].parsed.session
+	requireMessages(t, after, []int{1, 2}, "A message.", "A reply.")
+	if after.Messages[0].ID != anchor {
+		t.Fatal("reparse changed the original message anchor")
+	}
+}
+
 func TestRefreshRecoversFromMalformedAndLongLines(t *testing.T) {
 	store, home := isolatedStore(t)
 	path := filepath.Join(home, ".codex", "sessions", "rollout-fixture.jsonl")

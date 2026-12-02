@@ -504,9 +504,9 @@ func TestReviewKeepsNewMessagesWhenResumingWithSmallBudget(t *testing.T) {
 
 func TestReviewCorrectsInvalidFirstBatchOnce(t *testing.T) {
 	messages := []Input{
-		{ID: "u1", Role: "user", Text: strings.Repeat("请核对索引的覆盖范围。", 4)},
-		{ID: "a1", Role: "assistant", Text: strings.Repeat("确认查询走预期索引。", 4)},
-		{ID: "a2", Role: "assistant", Text: strings.Repeat("补充了查询回归测试。", 4)},
+		{ID: "u1", Role: "user", Text: "请核对索引的覆盖范围。旧查询先按租户过滤，再按时间倒序，请检查执行计划。"},
+		{ID: "a1", Role: "assistant", Text: "确认查询走预期索引。执行计划使用了租户字段，时间排序也命中组合索引。"},
+		{ID: "a2", Role: "assistant", Text: "补充了查询回归测试。覆盖多租户相同时间的记录，并确认返回顺序稳定。"},
 	}
 	const corrected = `{"topics":[{"title":"索引检查","problem":"核对索引覆盖字段","status":"open","evidence":["u1"]}]}`
 	const discarded = "discarded raw provider output"
@@ -524,12 +524,14 @@ func TestReviewCorrectsInvalidFirstBatchOnce(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			requests := make(chan struct{}, 2)
+			var firstPrompt, firstTranscript string
 			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var body struct{ Messages []struct{ Content string } }
-				var batch []Input
+				var body struct {
+					Messages []struct{ Role, Content string }
+				}
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Messages) != 2 ||
-					json.Unmarshal([]byte(body.Messages[1].Content), &batch) != nil {
-					t.Error("invalid review request")
+					body.Messages[0].Role != "system" || body.Messages[1].Role != "user" {
+					t.Error("invalid review request roles")
 					http.Error(w, "invalid batch", http.StatusBadRequest)
 					return
 				}
@@ -541,13 +543,21 @@ func TestReviewCorrectsInvalidFirstBatchOnce(t *testing.T) {
 					return
 				}
 				prompt, transcript := body.Messages[0].Content, body.Messages[1].Content
-				if !slices.Equal(batch, messages) || len(prompt)+len(transcript)+128 > MinInputBudget {
-					t.Errorf("request %d should preserve the whole batch within budget", len(requests))
+				if len(prompt)+len(transcript)+128 > MinInputBudget {
+					t.Errorf("request %d exceeds input budget", len(requests))
 				}
 				reply := test.firstReply
-				if len(requests) == 2 {
-					if !strings.Contains(prompt, test.reason) || strings.Contains(prompt+transcript, discarded) {
-						t.Errorf("correction should include the exact validation reason without model output: %q", prompt)
+				if len(requests) == 1 {
+					firstPrompt, firstTranscript = prompt, transcript
+					var batch []Input
+					if json.Unmarshal([]byte(transcript), &batch) != nil || !slices.Equal(batch, messages) {
+						t.Error("first request must contain the complete JSON transcript")
+					}
+				} else {
+					feedback, ok := strings.CutPrefix(transcript, firstTranscript)
+					if prompt != firstPrompt || !ok || !strings.Contains(feedback, test.reason) ||
+						len(feedback) > reviewCorrectionHeadroom || strings.Contains(prompt+transcript, discarded) {
+						t.Errorf("retry changed prefix or returned invalid validation feedback %q", feedback)
 					}
 					reply = corrected
 				}

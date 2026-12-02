@@ -2,6 +2,7 @@
 package sessions
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,11 +33,14 @@ type Session struct {
 	Updated            string    `json:"updated"`
 	ParentID           string    `json:"parentId"`
 	Messages           []Message `json:"messages"`
+	body               *archivedTranscript
 }
 
 type ScanReport struct {
-	Environments []Environment `json:"environments"`
-	Roots        []ScanRoot    `json:"roots"`
+	Environments       []Environment `json:"environments"`
+	Roots              []ScanRoot    `json:"roots"`
+	ArchiveIncomplete  bool          `json:"archiveIncomplete,omitempty"`
+	LastSuccessfulScan string        `json:"lastSuccessfulScan,omitempty"`
 
 	MessageRevisions    map[string]string `json:"-"`
 	DiscoveryTime       time.Duration     `json:"-"`
@@ -53,6 +57,7 @@ type ScanRoot struct {
 	Directory    string `json:"directory"`
 	State        string `json:"state"`
 	Sessions     int    `json:"sessions"`
+	Configured   bool   `json:"configured,omitempty"`
 }
 
 type Message struct {
@@ -72,6 +77,8 @@ type Store struct {
 	disk       map[source]diskCacheEntry
 	diskSize   int
 	diskDirty  bool
+	archive    *transcriptArchive
+	progress   progressState
 }
 
 type source struct {
@@ -123,8 +130,28 @@ func New(home string) *Store {
 // Scan reads default locations and any extra directories keyed by agent ID.
 // It returns the current snapshot and non-fatal diagnostics.
 func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport) {
+	items, warnings, report := s.ScanReadOnly(extra)
+	for i := range items {
+		if items[i].body == nil {
+			items[i].Messages = slices.Clone(items[i].Messages)
+			continue
+		}
+		item, err := items[i].WithMessages(context.Background())
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("read archived transcript: %v", err))
+			continue
+		}
+		items[i] = item
+	}
+	return items, warnings, report
+}
+
+// ScanReadOnly shares immutable message slices with the source cache.
+func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, ScanReport) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.progress.start(scanDiscovering, 0)
+	defer s.progress.start(scanIdle, 0)
 
 	s.ensureDiskCacheLoaded()
 	discoverStarted := time.Now()
@@ -133,13 +160,15 @@ func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport
 	report.DiscoveryTime = time.Since(discoverStarted)
 
 	refreshStarted := time.Now()
+	s.progress.start(scanReading, len(sources))
 	type refreshResult struct {
 		file    *cachedFile
 		changed bool
 		err     error
 	}
 	results := make([]refreshResult, len(sources))
-	workers := min(len(sources), min(max(runtime.GOMAXPROCS(0), 2), 6))
+	// Each active parser can hold a long log line and its decoded payload.
+	workers := min(len(sources), min(max(runtime.GOMAXPROCS(0), 2), 4))
 	if workers <= 1 {
 		for i, discovered := range sources {
 			src := discovered.source
@@ -149,6 +178,7 @@ func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport
 			}
 			file, changed, err := src.refreshWithDisk(s.files[src], diskPtr)
 			results[i] = refreshResult{file: file, changed: changed, err: err}
+			s.progress.advance()
 		}
 	} else {
 		jobs := make(chan int, len(sources))
@@ -169,12 +199,27 @@ func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport
 					}
 					file, changed, err := src.refreshWithDisk(s.files[src], diskPtr)
 					results[i] = refreshResult{file: file, changed: changed, err: err}
+					s.progress.advance()
 				}
 			}()
 		}
 		wg.Wait()
 	}
 	report.FileRefreshTime = time.Since(refreshStarted)
+
+	if s.archive != nil {
+		cold := make([]*cachedFile, 0, len(results))
+		for _, result := range results {
+			cold = append(cold, result.file)
+		}
+		moved, err := s.archive.storeCold(cold, time.Now().AddDate(0, 0, -hotTranscriptDays), &s.progress)
+		if err != nil {
+			report.ArchiveIncomplete = true
+			warnings = append(warnings, fmt.Sprintf("store archived transcripts: %v", err))
+		}
+		s.diskDirty = s.diskDirty || moved
+	}
+	s.progress.start(scanSaving, 0)
 
 	files := make(map[source]*cachedFile, len(sources))
 	byID := make(map[string]candidate)
@@ -268,12 +313,16 @@ func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport
 			byID[current.session.ID] = current
 		}
 	}
+	limitRecordCache(files, maxCachedRecords)
 	s.files = files
 	if s.cachePath != "" && (s.diskDirty || len(files) != s.diskSize) {
 		cacheStarted := time.Now()
 		if s.saveDiskCache(files) {
 			s.diskDirty = false
 			s.diskSize = len(files)
+		} else if s.archive != nil {
+			report.ArchiveIncomplete = true
+			warnings = append(warnings, "无法保存本地会话索引")
 		}
 		report.CacheWriteTime = time.Since(cacheStarted)
 	}
@@ -322,7 +371,6 @@ func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport
 				}
 			}
 		}
-		session.Messages = slices.Clone(session.Messages)
 		result = append(result, session)
 	}
 	slices.SortFunc(result, func(a, b Session) int {
@@ -346,7 +394,7 @@ func (c candidate) preferredTo(other candidate) bool {
 	if order := c.updated.Compare(other.updated); order != 0 {
 		return order > 0
 	}
-	if a, b := len(c.session.Messages), len(other.session.Messages); a != b {
+	if a, b := c.session.MessageCount(), other.session.MessageCount(); a != b {
 		return a > b
 	}
 	if c.session.Agent == "codex" {
@@ -573,7 +621,7 @@ func (s *Store) discover(extra map[string][]string, mounts windowsMounts) ([]dis
 			}
 			platform, distro := locationOf(root)
 			index := len(report.Roots)
-			report.Roots = append(report.Roots, ScanRoot{Agent: agent, Platform: platform, WSL: distro, Directory: root, State: "scanned"})
+			report.Roots = append(report.Roots, ScanRoot{Agent: agent, Platform: platform, WSL: distro, Directory: root, State: "scanned", Configured: dirs[dir]})
 			status := &report.Roots[index]
 			if agent == "antigravity" {
 				status.AgentVariant = antigravityVariant(root)

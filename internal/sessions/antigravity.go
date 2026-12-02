@@ -159,7 +159,7 @@ func (src source) refreshAntigravity(old *cachedFile, info os.FileInfo) (*cached
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		next.parsed = src.buildSession(records, info.ModTime())
+		next.parsed = src.buildSession(records, info.ModTime(), recordActivity{})
 		return nil
 	})
 	if err != nil {

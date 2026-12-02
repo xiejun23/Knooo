@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"context"
 	"encoding/gob"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ import (
 const (
 	legacySessionCacheVersion = 2
 	sessionCacheVersion       = 3
+	archiveCacheVersion       = 4
 )
 
 type diskCachePayload struct {
@@ -33,6 +35,9 @@ type diskCacheEntry struct {
 	Session      Session
 	Updated      time.Time
 	ParentRef    string
+	Revision     string
+	BodyCount    int
+	BodyLast     string
 }
 
 // SetCachePath configures a persistent disk cache file used to speed up cold restarts.
@@ -51,20 +56,29 @@ func (s *Store) ensureDiskCacheLoaded() {
 		return
 	}
 	s.diskLoaded = true
-	file, err := os.Open(s.cachePath)
-	if err != nil {
+	if s.archive != nil && s.readDiskCache(s.cachePath+".index") {
 		return
+	}
+	if s.readDiskCache(s.cachePath) && s.archive != nil {
+		s.diskDirty = true
+	}
+}
+
+func (s *Store) readDiskCache(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
 	}
 	defer file.Close()
 	dec, err := zstd.NewReader(file, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
 	if err != nil {
-		return
+		return false
 	}
 	defer dec.Close()
 	decoder := gob.NewDecoder(dec)
 	var payload diskCachePayload
 	if err := decoder.Decode(&payload); err != nil {
-		return
+		return false
 	}
 	entries := make(map[source]diskCacheEntry, len(payload.Entries))
 	switch payload.Version {
@@ -72,33 +86,49 @@ func (s *Store) ensureDiskCacheLoaded() {
 		for _, entry := range payload.Entries {
 			entries[source{agent: entry.Agent, path: entry.Path}] = entry
 		}
-	case sessionCacheVersion:
+	case sessionCacheVersion, archiveCacheVersion:
 		if payload.EntryCount < 0 || len(payload.Entries) != 0 {
-			return
+			return false
 		}
 		for range payload.EntryCount {
 			var entry diskCacheEntry
 			if err := decoder.Decode(&entry); err != nil {
-				return
+				return false
+			}
+			if entry.BodyCount > 0 {
+				if s.archive == nil {
+					return false
+				}
+				entry.Session.body = s.archive.reference(entry.Revision, entry.BodyCount, entry.BodyLast)
+				if entry.Session.body == nil {
+					return false
+				}
 			}
 			entries[source{agent: entry.Agent, path: entry.Path}] = entry
 		}
 		if len(entries) != payload.EntryCount {
-			return
+			return false
 		}
 	default:
-		return
+		return false
 	}
 	if decoder.Decode(&struct{}{}) != io.EOF {
-		return
+		return false
 	}
 	s.disk = entries
 	s.diskSize = len(entries)
 	s.diskDirty = s.diskDirty || payload.Version == legacySessionCacheVersion
+	return true
 }
 
 func (s *Store) saveDiskCache(files map[source]*cachedFile) bool {
-	dir := filepath.Dir(s.cachePath)
+	path := s.cachePath
+	version := sessionCacheVersion
+	if s.archive != nil {
+		path += ".index"
+		version = archiveCacheVersion
+	}
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return false
 	}
@@ -107,29 +137,33 @@ func (s *Store) saveDiskCache(files map[source]*cachedFile) bool {
 		return false
 	}
 	tmpPath := tmp.Name()
-	enc, err := zstd.NewWriter(tmp, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	enc, err := zstd.NewWriter(tmp,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(1<<20),
+	)
 	if err != nil {
 		tmp.Close()
 		_ = os.Remove(tmpPath)
 		return false
 	}
-	encodeErr := encodeDiskCache(gob.NewEncoder(enc), files)
+	encodeErr := encodeDiskCache(gob.NewEncoder(enc), files, version)
 	closeEncErr := enc.Close()
 	closeFileErr := tmp.Close()
 	if encodeErr != nil || closeEncErr != nil || closeFileErr != nil {
 		_ = os.Remove(tmpPath)
 		return false
 	}
-	if err := os.Rename(tmpPath, s.cachePath); err != nil {
+	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return false
 	}
 	return true
 }
 
-func encodeDiskCache(encoder *gob.Encoder, files map[source]*cachedFile) error {
+func encodeDiskCache(encoder *gob.Encoder, files map[source]*cachedFile, version int) error {
 	// Write one gob value per source to bound temporary buffers by a single transcript.
-	if err := encoder.Encode(diskCachePayload{Version: sessionCacheVersion, EntryCount: len(files)}); err != nil {
+	if err := encoder.Encode(diskCachePayload{Version: version, EntryCount: len(files)}); err != nil {
 		return err
 	}
 	for src, file := range files {
@@ -142,6 +176,18 @@ func encodeDiskCache(encoder *gob.Encoder, files map[source]*cachedFile) error {
 			Session:   file.parsed.session,
 			Updated:   file.parsed.updated,
 			ParentRef: file.parsed.parentRef,
+			Revision:  file.messageRevision,
+		}
+		if body := entry.Session.body; body != nil {
+			if version == archiveCacheVersion {
+				entry.BodyCount, entry.BodyLast = body.count, body.last
+			} else {
+				session, err := entry.Session.WithMessages(context.Background())
+				if err != nil {
+					return err
+				}
+				entry.Session = session
+			}
 		}
 		if file.wal != nil {
 			entry.HasWAL = true
@@ -175,9 +221,10 @@ func (src source) refreshWithDisk(old *cachedFile, disk *diskCacheEntry) (*cache
 			}
 			if matched {
 				return &cachedFile{
-					info:     info,
-					wal:      walInfo,
-					badLines: disk.BadLines,
+					info:            info,
+					wal:             walInfo,
+					badLines:        disk.BadLines,
+					messageRevision: disk.Revision,
 					parsed: candidate{
 						session:   disk.Session,
 						updated:   disk.Updated,

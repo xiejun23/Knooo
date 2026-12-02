@@ -125,17 +125,24 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
 			db.Close()
 			return nil, err
 		}
-	} else if id, err := a.reviewModel(); err != nil {
-		db.Close()
-		return nil, err
-	} else if id != "" {
-		a.startReview()
+	} else {
+		id, err := a.reviewModel()
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		if id != "" {
+			a.startReview()
+		}
 	}
 	return a, nil
 }
 
 func (a *app) Close() error {
 	a.review.stop()
+	if a.reader != nil {
+		return errors.Join(a.reader.Close(), a.db.Close())
+	}
 	return a.db.Close()
 }
 
@@ -202,16 +209,24 @@ func (a *app) routes(ui http.Handler, version, changelog string) http.Handler {
 		a.mu.RUnlock()
 		items := make([]overviewItem, 0, len(records))
 		for _, item := range records {
-			count := len(item.Messages)
+			count := item.MessageCount()
 			item.Messages = nil
 			items = append(items, overviewItem{Session: item, Count: count, Archived: archived[item.ID]})
 		}
 		jsonReply(w, map[string]any{"sessions": items, "warnings": warnings, "sources": sources, "coverage": coverage})
 	})
 	mux.HandleFunc("POST /api/refresh", a.scan)
+	mux.HandleFunc("GET /api/scan-progress", func(w http.ResponseWriter, _ *http.Request) {
+		if a.reader == nil || a.demo {
+			jsonReply(w, sessions.ScanProgress{Phase: "idle"})
+			return
+		}
+		jsonReply(w, a.reader.Progress())
+	})
 	mux.HandleFunc("GET /api/history/search", a.searchHistory)
 	mux.HandleFunc("POST /api/history/archive", a.setHistoryArchive)
 	mux.HandleFunc("GET /api/session", a.detail)
+	mux.HandleFunc("GET /api/session/messages", a.transcript)
 	mux.HandleFunc("POST /api/distill", a.generate)
 	mux.HandleFunc("GET /api/connections", a.modelConnections)
 	mux.HandleFunc("POST /api/connections", a.setModelConnection)
@@ -311,20 +326,31 @@ func (a *app) scan(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) scanSources(sources map[string][]string, trigger string) {
 	started := time.Now()
-	records, warnings, coverage := a.reader.Scan(sources)
+	var archiveErr error
+	if a.data != "" {
+		archiveErr = a.reader.EnableArchive()
+	}
+	records, warnings, coverage := a.reader.ScanReadOnly(sources)
+	if archiveErr != nil {
+		coverage.ArchiveIncomplete = true
+		warnings = append(warnings, "无法启用历史正文索引："+archiveErr.Error())
+	}
 	slices.SortStableFunc(records, func(x, y sessions.Session) int { return compareTime(y.Updated, x.Updated) })
 	revisions := coverage.MessageRevisions
+	finished := time.Now()
 	a.mu.Lock()
 	previousRevisions := a.revisions
 	changed := !maps.Equal(a.revisions, revisions) || !slices.Equal(a.warnings, warnings) ||
-		!slices.Equal(a.coverage.Roots, coverage.Roots) || !slices.Equal(a.coverage.Environments, coverage.Environments)
+		a.coverage.ArchiveIncomplete != coverage.ArchiveIncomplete ||
+		!slices.Equal(a.coverage.Roots, coverage.Roots) || !slices.EqualFunc(a.coverage.Environments, coverage.Environments, sameScanEnvironment)
+	updateScanFreshness(&coverage, a.coverage, finished)
 	a.sessions, a.warnings, a.sources, a.coverage = records, warnings, sources, coverage
 	a.revisions = revisions
 	a.mu.Unlock()
 	elapsed := time.Since(started)
 
 	wasScanned := !a.lastScan.IsZero()
-	a.lastScan = time.Now()
+	a.lastScan = finished
 
 	if !wasScanned {
 		trigger = "startup"
@@ -366,14 +392,27 @@ func compareTime(x, y string) int {
 }
 
 func (a *app) session(id string) (sessions.Session, bool) {
+	item, _, ok := a.sessionWithRevision(id)
+	return item, ok
+}
+
+func (a *app) sessionWithRevision(id string) (sessions.Session, string, bool) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	for _, item := range a.sessions {
 		if item.ID == id {
-			return item, true
+			return item, a.revisions[id], true
 		}
 	}
-	return sessions.Session{}, false
+	return sessions.Session{}, "", false
+}
+
+func readSessionMessages(w http.ResponseWriter, r *http.Request, item sessions.Session) (sessions.Session, bool) {
+	item, err := item.WithMessages(r.Context())
+	if err != nil {
+		http.Error(w, "无法读取会话正文", http.StatusInternalServerError)
+	}
+	return item, err == nil
 }
 
 func inputs(s sessions.Session) []distill.Input {
@@ -406,6 +445,10 @@ func (a *app) detail(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.session(r.URL.Query().Get("id"))
 	if !ok {
 		http.Error(w, "会话暂不可用，请刷新来源", 404)
+		return
+	}
+	s, ok = readSessionMessages(w, r, s)
+	if !ok {
 		return
 	}
 	var list []distill.Topic
@@ -443,6 +486,11 @@ func (a *app) detail(w http.ResponseWriter, r *http.Request) {
 		index := slices.IndexFunc(s.Messages, func(m sessions.Message) bool { return m.ID == id })
 		response["staleAnchor"] = index < 0 || messageEvidenceVersion(s.Messages[index]) != version
 	}
+	if r.URL.Query().Get("view") == "topics" {
+		response["messageCount"] = s.MessageCount()
+		s.Messages = nil
+		response["session"] = s
+	}
 	jsonReply(w, response)
 }
 
@@ -460,6 +508,10 @@ func (a *app) generate(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.session(body.ID)
 	if !ok {
 		http.Error(w, "找不到会话", 404)
+		return
+	}
+	s, ok = readSessionMessages(w, r, s)
+	if !ok {
 		return
 	}
 	messages := inputs(s)
@@ -520,9 +572,9 @@ func (a *app) generate(w http.ResponseWriter, r *http.Request) {
 func (a *app) notes(w http.ResponseWriter, r *http.Request) {
 	a.ensureSessionIndex()
 	snapshot := a.sessionsSnapshot()
-	messages := make(map[string][]sessions.Message, len(snapshot))
+	sessionsByID := make(map[string]sessions.Session, len(snapshot))
 	for _, s := range snapshot {
-		messages[s.ID] = s.Messages
+		sessionsByID[s.ID] = s
 	}
 	rows, err := a.db.QueryContext(r.Context(), `SELECT id,session,content FROM notes ORDER BY id DESC`)
 	if err != nil {
@@ -538,7 +590,11 @@ func (a *app) notes(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "无法读取知识条目", 500)
 			return
 		}
-		n.Topic = checkTopicEvidence([]distill.Topic{n.Topic}, messages[n.SessionID])[0]
+		session, ok := readSessionMessages(w, r, sessionsByID[n.SessionID])
+		if !ok {
+			return
+		}
+		n.Topic = checkTopicEvidence([]distill.Topic{n.Topic}, session.Messages)[0]
 		items = append(items, n)
 	}
 	if rows.Err() != nil {
@@ -556,6 +612,10 @@ func (a *app) saveNote(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.session(n.SessionID)
 	if !ok || strings.TrimSpace(n.Topic.Title) == "" || len(n.Topic.Evidence) == 0 {
 		http.Error(w, "知识条目需要标题和原文依据", 400)
+		return
+	}
+	s, ok = readSessionMessages(w, r, s)
+	if !ok {
 		return
 	}
 	current := stampTopicEvidence([]distill.Topic{n.Topic}, s.Messages)[0]

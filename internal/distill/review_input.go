@@ -2,9 +2,9 @@ package distill
 
 import (
 	"encoding/json"
-	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -136,12 +136,18 @@ func foldReviewRepeats(text string) string {
 	}
 	var out strings.Builder
 	var previous string
-	offset, copied, repeats := 0, 0, 0
+	offset, copied, repeatStart, repeats := 0, 0, 0, 0
 	flush := func() {
-		if repeats > 0 {
-			fmt.Fprintf(&out, "[以上片段共 %d 次]\n", repeats+1)
-			copied, repeats = offset, 0
+		if repeats == 0 {
+			return
 		}
+		marker := "[以上片段共 " + strconv.Itoa(repeats+1) + " 次]\n"
+		if len(marker) < offset-repeatStart {
+			out.WriteString(text[copied:repeatStart])
+			out.WriteString(marker)
+			copied = offset
+		}
+		repeats = 0
 	}
 	for part := range strings.SplitAfterSeq(text, separator) {
 		if part == "" {
@@ -150,7 +156,7 @@ func foldReviewRepeats(text string) string {
 		content := strings.TrimSuffix(part, separator)
 		if offset > 0 && previous == content {
 			if repeats == 0 {
-				out.WriteString(text[copied:offset])
+				repeatStart = offset
 			}
 			repeats++
 		} else {
@@ -174,13 +180,7 @@ var (
 )
 
 func shortenReviewMessage(message Input, limit int) string {
-	text := foldReviewRepeats(message.Text)
-	message.Text = text
-	if len(text) <= limit {
-		if raw, _ := json.Marshal(message); len(raw) <= limit {
-			return string(raw)
-		}
-	}
+	text := message.Text
 	anchors := []int{0, len(text)}
 	for _, marker := range []*regexp.Regexp{reviewError, reviewErrorCode} {
 		if loc := marker.FindStringIndex(text); loc != nil {

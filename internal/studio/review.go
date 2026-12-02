@@ -339,9 +339,15 @@ func (a *app) retryReview(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "会话不存在", http.StatusNotFound)
 		return
 	}
-	if len(session.Messages) == 0 {
+	if session.MessageCount() == 0 {
 		http.Error(w, "会话没有可重新提炼的消息", http.StatusBadRequest)
 		return
+	}
+	if body.Incremental {
+		session, found = readSessionMessages(w, r, session)
+		if !found {
+			return
+		}
 	}
 	a.review.Lock()
 	queued, err := a.queueReviewRetry(r.Context(), session, body.Incremental)
@@ -577,8 +583,31 @@ func (a *app) processReviews(ctx context.Context, scan bool) {
 				continue
 			}
 			previous := cached[item.ID]
-			checkpoint, valid := previous.verified(item.Messages, revision)
 			retry := previous.Retry
+			count := item.MessageCount()
+			if retry == nil && previous.revision != "" && previous.revision == revision && previous.Consumed == count {
+				continue
+			}
+			isManual := retry != nil
+			legacyComplete := previous.Consumed == -1 && previous.revision != "" && previous.revision == revision
+			if !legacyComplete {
+				if count == 0 || !isManual && (reviewOutsideWindow(item, maxAgeDays, now) || !reviewCooldownUntil(item, now).IsZero()) {
+					continue
+				}
+				if failure, ok := persistedFailures[item.ID]; ok && failure.revision == revision {
+					continue
+				}
+			}
+			item, err = item.WithMessages(ctx)
+			if err != nil {
+				if ctx.Err() == nil {
+					a.reviewFailure(ctx, "无法读取会话正文", false)
+				}
+				failed = true
+				next = len(items)
+				break
+			}
+			checkpoint, valid := previous.verified(item.Messages, revision)
 			if retry != nil {
 				progress := storedReview{revision: retry.Revision, reviewCheckpoint: reviewCheckpoint{Consumed: retry.Consumed, Topics: retry.Topics}}
 				checkpoint, _ = progress.verified(item.Messages, revision)
@@ -592,11 +621,7 @@ func (a *app) processReviews(ctx context.Context, scan bool) {
 				}
 				continue
 			}
-			if len(item.Messages) == 0 {
-				continue
-			}
-			isManual := retry != nil
-			if !isManual && (reviewOutsideWindow(item, maxAgeDays, now) || !reviewCooldownUntil(item, now).IsZero()) {
+			if count == 0 {
 				continue
 			}
 			if failure, ok := persistedFailures[item.ID]; ok && failure.revision == revision {
@@ -833,10 +858,8 @@ func latestActivity(item sessions.Session) time.Time {
 	if ts, err := time.Parse(time.RFC3339Nano, item.Updated); err == nil {
 		latest = ts
 	}
-	if n := len(item.Messages); n > 0 {
-		if ts, err := time.Parse(time.RFC3339Nano, item.Messages[n-1].Timestamp); err == nil && ts.After(latest) {
-			latest = ts
-		}
+	if ts, err := time.Parse(time.RFC3339Nano, item.LastMessageTime()); err == nil && ts.After(latest) {
+		latest = ts
 	}
 	return latest
 }
@@ -990,13 +1013,20 @@ func (a *app) reviews(w http.ResponseWriter, r *http.Request) {
 	for _, item := range scoped {
 		revision := revisions[item.ID]
 		previous := cached[item.ID]
+		if previous.revision != "" {
+			var ok bool
+			item, ok = readSessionMessages(w, r, item)
+			if !ok {
+				return
+			}
+		}
 		checkpoint, valid := previous.verified(item.Messages, revision)
 		entry := reviewEntry{State: "queued", Topics: stampTopicEvidence(publicReviewTopics(checkpoint.Topics), item.Messages)}
 		persisted := persistedFailures[item.ID]
 		isManual := previous.Retry != nil
 		cooldownUntil := reviewCooldownUntil(item, now)
 		switch {
-		case len(item.Messages) == 0 || !isManual && valid && checkpoint.Consumed == len(item.Messages):
+		case item.MessageCount() == 0 || !isManual && valid && checkpoint.Consumed == item.MessageCount():
 			entry.State = "ready"
 		case settingsErr != nil:
 			entry.State = "error"
@@ -1019,7 +1049,7 @@ func (a *app) reviews(w http.ResponseWriter, r *http.Request) {
 				result.Error = persisted.message
 			}
 		}
-		entry.Session.Count = len(item.Messages)
+		entry.Session.Count = item.MessageCount()
 		item.Messages = nil
 		entry.Session.Session = item
 		result.Entries = append(result.Entries, entry)
