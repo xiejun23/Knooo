@@ -337,18 +337,20 @@ func (a *app) scanSources(sources map[string][]string, trigger string) {
 	}
 	slices.SortStableFunc(records, func(x, y sessions.Session) int { return compareTime(y.Updated, x.Updated) })
 	revisions := coverage.MessageRevisions
+	finished := time.Now()
 	a.mu.Lock()
 	previousRevisions := a.revisions
 	changed := !maps.Equal(a.revisions, revisions) || !slices.Equal(a.warnings, warnings) ||
 		a.coverage.ArchiveIncomplete != coverage.ArchiveIncomplete ||
-		!slices.Equal(a.coverage.Roots, coverage.Roots) || !slices.Equal(a.coverage.Environments, coverage.Environments)
+		!slices.Equal(a.coverage.Roots, coverage.Roots) || !slices.EqualFunc(a.coverage.Environments, coverage.Environments, sameScanEnvironment)
+	updateScanFreshness(&coverage, a.coverage, finished)
 	a.sessions, a.warnings, a.sources, a.coverage = records, warnings, sources, coverage
 	a.revisions = revisions
 	a.mu.Unlock()
 	elapsed := time.Since(started)
 
 	wasScanned := !a.lastScan.IsZero()
-	a.lastScan = time.Now()
+	a.lastScan = finished
 
 	if !wasScanned {
 		trigger = "startup"

@@ -31,9 +31,9 @@ type SearchMatchPage = { matches:Match[]; hasMore:boolean };
 type Note = { id: number; sessionId: string; topic: Topic };
 type ReaderFocus = {id:string;anchor?:string;tab:'topic'|'raw';evidenceVersion?:string};
 type OpenSession = (id:string,anchor?:string,tab?:ReaderFocus['tab'],evidenceVersion?:string)=>void;
-type ScanEnvironment = Location & { home?:string; state:string };
-type ScanRoot = Location & AgentSource & { directory:string; state:string; sessions:number };
-type Coverage = { environments:ScanEnvironment[]; roots:ScanRoot[]; archiveIncomplete?:boolean };
+type ScanEnvironment = Location & { home?:string; state:string; lastSuccessfulScan?:string };
+type ScanRoot = Location & AgentSource & { directory:string; state:string; sessions:number; configured?:boolean };
+type Coverage = { environments:ScanEnvironment[]; roots:ScanRoot[]; archiveIncomplete?:boolean; lastSuccessfulScan?:string };
 type Listing = { sessions: Session[]; warnings: string[] | null; coverage?:Coverage };
 type ScanPhase = 'idle' | 'discovering' | 'reading' | 'indexing' | 'saving';
 type ScanProgress = { phase:ScanPhase; completed:number; total:number };
@@ -174,6 +174,7 @@ function App() {
  const [model,setModel] = useState('');
  const [refreshing, setRefreshing] = useState(false);
  const [loadingListing, setLoadingListing] = useState(true);
+ const [automaticRefreshFailed, setAutomaticRefreshFailed] = useState(false);
  const [ready, setReady] = useState(false);
  const [error, setError] = useState('');
  const [notice, setNotice] = useState('');
@@ -286,6 +287,7 @@ function App() {
   if (seq > listingApplied.current) {
    listingApplied.current = seq;
    setListing(next);
+   setAutomaticRefreshFailed(false);
    setReady(true);
   }
   return next;
@@ -351,7 +353,7 @@ function App() {
      await loadListing();
     }
    } catch {
-    // Keep the visible history until the next incremental scan succeeds.
+    if (active) setAutomaticRefreshFailed(true);
    } finally {
     if (active) timer=setTimeout(poll,15000);
    }
@@ -454,7 +456,9 @@ function App() {
     </>}
     {page==='sessions' && <>
      <Heading title="会话" description={about?.demo ? '示例会话 · 按项目浏览 Agent 历史。' : '自动发现本机 Agent 的会话记录。'} action={refreshAction}/>
-     <SessionLibrary listing={listing} scanning={scanning} scanNotice={scanNotice} selected={focus?.id} open={(id,anchor)=>open(id,anchor,'raw')} reload={loadListing} onError={fail} onNotice={setNotice}/>
+     <SessionLibrary listing={listing} scanning={scanning} scanNotice={scanNotice}
+      freshness={about?.demo !== true && listing.coverage ? <ScanFreshness coverage={listing.coverage} refreshFailed={automaticRefreshFailed} scanning={scanning} onRefresh={()=>void refresh()}/> : null}
+      selected={focus?.id} open={(id,anchor)=>open(id,anchor,'raw')} reload={loadListing} onError={fail} onNotice={setNotice}/>
     </>}
     {page==='search' && <>
      <Heading title="搜索" description="查找会话原文、标题或来源路径。" action={refreshAction}/>
@@ -916,9 +920,38 @@ const scanLabels:Record<string,string> = {
  scanned:'已扫描', missing:'目录不存在', partial:'部分读取', unavailable:'无法读取', stopped:'未运行，未扫描', empty:'未发现发行版',
 };
 
+function sourceNeedsAttention(root:ScanRoot) {
+ return root.state==='partial' || root.state==='unavailable' || root.state==='missing' && root.configured;
+}
+
+function ScanFreshness({coverage,refreshFailed,scanning,onRefresh}:{
+ coverage:Coverage;refreshFailed:boolean;scanning:boolean;onRefresh:()=>void;
+}) {
+ const unavailable = coverage.environments.filter(env=>env.state==='stopped' || env.state==='unavailable');
+ const unavailableKeys = new Set(unavailable.map(locationKey));
+ const affected = [
+  ...unavailable.map(env=>({key:locationKey(env), label:locationLabel(env), state:env.state, path:env.home})),
+  ...coverage.roots.filter(root=>sourceNeedsAttention(root) && !unavailableKeys.has(locationKey(root)))
+   .map(root=>({key:`${root.agent}:${root.directory}`, label:`${locationLabel(root)} · ${agentName(root)}`, state:root.state, path:root.directory})),
+ ];
+ const last = coverage.lastSuccessfulScan;
+ return <section className="scan-freshness" aria-label="会话扫描状态">
+  <div className="scan-freshness-line">
+   <span>{last ? <>上次成功扫描 <time dateTime={last}>{historyTime(last)}</time></> : '本次启动暂无成功扫描'}</span>
+   {(refreshFailed || affected.length>0) && <button type="button" className="button secondary" disabled={scanning} onClick={onRefresh}>重新扫描</button>}
+  </div>
+  {refreshFailed && <p role="status">自动刷新失败，当前显示上次读取的会话。</p>}
+  {affected.length>0 && <div className="scan-freshness-issues">
+   <strong>部分来源暂未更新</strong>
+   <ul>{affected.slice(0,3).map(source=><li key={source.key} title={source.path && displayPath(source.path)}>{source.label} · {scanLabels[source.state]}</li>)}
+    {affected.length>3 && <li>另有 {affected.length-3} 个来源，展开「扫描来源」查看。</li>}
+   </ul>
+  </div>}
+ </section>;
+}
+
 function ScanCoverage({coverage,warnings}: {coverage:Coverage;warnings:string[]}) {
  const grouped = new Map(coverage.environments.map(env=>[locationKey(env),{env,roots:[] as ScanRoot[]}]));
- const indexedAgents = new Set(coverage.roots.filter(root=>root.sessions>0).map(root=>root.agent));
  for (const root of coverage.roots) {
   const key=locationKey(root);
   const group=grouped.get(key);
@@ -931,9 +964,10 @@ function ScanCoverage({coverage,warnings}: {coverage:Coverage;warnings:string[]}
    return `${locationLabel(env)} ${env.state==='scanned' ? `${count} 条` : scanLabels[env.state]}`;
   }).join(' / ')}</span></summary>
   <div className="coverage-list">{[...grouped].map(([key,{env,roots}])=><section className="coverage-environment" key={key}>
-   <h3>{locationLabel(env)} <span>{env.state==='scanned' && roots.some(r=>r.state==='partial' || r.state==='unavailable') ? '部分读取' : scanLabels[env.state]}</span></h3>
+   <h3>{locationLabel(env)} <span>{env.state==='scanned' && roots.some(sourceNeedsAttention) ? '部分读取' : scanLabels[env.state]}</span></h3>
+   {env.lastSuccessfulScan && <small className="muted">上次成功扫描 <time dateTime={env.lastSuccessfulScan}>{historyTime(env.lastSuccessfulScan)}</time></small>}
    {env.home && <code className="coverage-home" title={env.home}>{displayPath(env.home)}</code>}
-   <ul>{roots.filter(root=>root.sessions>0 || indexedAgents.has(root.agent) && (root.state==='partial' || root.state==='unavailable')).map(root=><li key={`${root.agent}:${root.directory}`}>
+   <ul>{roots.filter(root=>root.sessions>0 || sourceNeedsAttention(root)).map(root=><li key={`${root.agent}:${root.directory}`}>
     <div><AgentBadge source={root}/><span>{scanLabels[root.state]}{(root.state==='scanned' || root.state==='partial') && ` · ${root.sessions} 条会话`}</span></div>
     <code title={root.directory}>{displayPath(root.directory)}</code>
    </li>)}</ul>
@@ -972,8 +1006,8 @@ type HistoryMatches = Record<string,Match>;
 type HistoryOpen = (id:string, anchor?:string)=>void;
 type HistorySelection = {picked:Set<string>; toggle:(id:string)=>void; busy:boolean};
 
-function SessionLibrary({listing,scanning,scanNotice,selected,open,reload,onError,onNotice}:{
- listing:Listing;scanning:boolean;scanNotice:ReactNode;selected?:string;open:HistoryOpen;reload:()=>Promise<Listing>;onError:(error:unknown)=>void;onNotice:(message:string)=>void;
+function SessionLibrary({listing,scanning,scanNotice,freshness,selected,open,reload,onError,onNotice}:{
+ listing:Listing;scanning:boolean;scanNotice:ReactNode;freshness:ReactNode;selected?:string;open:HistoryOpen;reload:()=>Promise<Listing>;onError:(error:unknown)=>void;onNotice:(message:string)=>void;
 }) {
  const [storedAgents,setAgents]=useState(()=>(localStorage.getItem('knooo-history-agent') ?? '').split(',').filter(Boolean));
  const [location,setLocation]=useState('');
@@ -1146,6 +1180,7 @@ function SessionLibrary({listing,scanning,scanNotice,selected,open,reload,onErro
    </div>
    {picking && <button className="button primary" disabled={busy || !picked.size} onClick={()=>void archivePicked()}>{busy ? <EagleMark flying/> : archived ? <ArchiveRestore size={16}/> : <Archive size={16}/>} {busy ? archived ? '正在恢复…' : '正在归档…' : `${archived ? '恢复' : '归档'}所选（${picked.size}）`}</button>}
   </div>
+  {freshness}
   {listing.coverage && <ScanCoverage coverage={listing.coverage} warnings={listing.warnings ?? []}/>}
   {scanNotice}
   {loading ? !scanNotice && <EagleLoading label="正在发现本机会话"/> :

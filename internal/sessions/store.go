@@ -37,9 +37,10 @@ type Session struct {
 }
 
 type ScanReport struct {
-	Environments      []Environment `json:"environments"`
-	Roots             []ScanRoot    `json:"roots"`
-	ArchiveIncomplete bool          `json:"archiveIncomplete,omitempty"`
+	Environments       []Environment `json:"environments"`
+	Roots              []ScanRoot    `json:"roots"`
+	ArchiveIncomplete  bool          `json:"archiveIncomplete,omitempty"`
+	LastSuccessfulScan string        `json:"lastSuccessfulScan,omitempty"`
 
 	MessageRevisions    map[string]string `json:"-"`
 	DiscoveryTime       time.Duration     `json:"-"`
@@ -56,6 +57,7 @@ type ScanRoot struct {
 	Directory    string `json:"directory"`
 	State        string `json:"state"`
 	Sessions     int    `json:"sessions"`
+	Configured   bool   `json:"configured,omitempty"`
 }
 
 type Message struct {
@@ -619,7 +621,7 @@ func (s *Store) discover(extra map[string][]string, mounts windowsMounts) ([]dis
 			}
 			platform, distro := locationOf(root)
 			index := len(report.Roots)
-			report.Roots = append(report.Roots, ScanRoot{Agent: agent, Platform: platform, WSL: distro, Directory: root, State: "scanned"})
+			report.Roots = append(report.Roots, ScanRoot{Agent: agent, Platform: platform, WSL: distro, Directory: root, State: "scanned", Configured: dirs[dir]})
 			status := &report.Roots[index]
 			if agent == "antigravity" {
 				status.AgentVariant = antigravityVariant(root)

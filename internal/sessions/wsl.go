@@ -19,10 +19,11 @@ import (
 )
 
 type Environment struct {
-	Platform string `json:"platform"`
-	WSL      string `json:"wsl,omitempty"`
-	Home     string `json:"home,omitempty"`
-	State    string `json:"state"`
+	Platform           string `json:"platform"`
+	WSL                string `json:"wsl,omitempty"`
+	Home               string `json:"home,omitempty"`
+	State              string `json:"state"`
+	LastSuccessfulScan string `json:"lastSuccessfulScan,omitempty"`
 }
 
 func wslEnvironments() []Environment {
