@@ -125,17 +125,29 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
 			db.Close()
 			return nil, err
 		}
-	} else if id, err := a.reviewModel(); err != nil {
-		db.Close()
-		return nil, err
-	} else if id != "" {
-		a.startReview()
+	} else {
+		id, err := a.reviewModel()
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		if reader != nil && data != "" {
+			if err := reader.EnableArchive(); err != nil {
+				a.recordEvent(platformEvent{Area: "scan", Level: "warning", Action: "无法启用历史正文磁盘缓存", Message: err.Error()})
+			}
+		}
+		if id != "" {
+			a.startReview()
+		}
 	}
 	return a, nil
 }
 
 func (a *app) Close() error {
 	a.review.stop()
+	if a.reader != nil {
+		return errors.Join(a.reader.Close(), a.db.Close())
+	}
 	return a.db.Close()
 }
 
@@ -202,7 +214,7 @@ func (a *app) routes(ui http.Handler, version, changelog string) http.Handler {
 		a.mu.RUnlock()
 		items := make([]overviewItem, 0, len(records))
 		for _, item := range records {
-			count := len(item.Messages)
+			count := item.MessageCount()
 			item.Messages = nil
 			items = append(items, overviewItem{Session: item, Count: count, Archived: archived[item.ID]})
 		}
@@ -376,6 +388,14 @@ func (a *app) session(id string) (sessions.Session, bool) {
 	return sessions.Session{}, false
 }
 
+func readSessionMessages(w http.ResponseWriter, r *http.Request, item sessions.Session) (sessions.Session, bool) {
+	item, err := item.WithMessages(r.Context())
+	if err != nil {
+		http.Error(w, "无法读取会话正文", http.StatusInternalServerError)
+	}
+	return item, err == nil
+}
+
 func inputs(s sessions.Session) []distill.Input {
 	result := make([]distill.Input, 0, len(s.Messages))
 	for _, m := range s.Messages {
@@ -406,6 +426,10 @@ func (a *app) detail(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.session(r.URL.Query().Get("id"))
 	if !ok {
 		http.Error(w, "会话暂不可用，请刷新来源", 404)
+		return
+	}
+	s, ok = readSessionMessages(w, r, s)
+	if !ok {
 		return
 	}
 	var list []distill.Topic
@@ -460,6 +484,10 @@ func (a *app) generate(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.session(body.ID)
 	if !ok {
 		http.Error(w, "找不到会话", 404)
+		return
+	}
+	s, ok = readSessionMessages(w, r, s)
+	if !ok {
 		return
 	}
 	messages := inputs(s)
@@ -520,9 +548,9 @@ func (a *app) generate(w http.ResponseWriter, r *http.Request) {
 func (a *app) notes(w http.ResponseWriter, r *http.Request) {
 	a.ensureSessionIndex()
 	snapshot := a.sessionsSnapshot()
-	messages := make(map[string][]sessions.Message, len(snapshot))
+	sessionsByID := make(map[string]sessions.Session, len(snapshot))
 	for _, s := range snapshot {
-		messages[s.ID] = s.Messages
+		sessionsByID[s.ID] = s
 	}
 	rows, err := a.db.QueryContext(r.Context(), `SELECT id,session,content FROM notes ORDER BY id DESC`)
 	if err != nil {
@@ -538,7 +566,11 @@ func (a *app) notes(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "无法读取知识条目", 500)
 			return
 		}
-		n.Topic = checkTopicEvidence([]distill.Topic{n.Topic}, messages[n.SessionID])[0]
+		session, ok := readSessionMessages(w, r, sessionsByID[n.SessionID])
+		if !ok {
+			return
+		}
+		n.Topic = checkTopicEvidence([]distill.Topic{n.Topic}, session.Messages)[0]
 		items = append(items, n)
 	}
 	if rows.Err() != nil {
@@ -556,6 +588,10 @@ func (a *app) saveNote(w http.ResponseWriter, r *http.Request) {
 	s, ok := a.session(n.SessionID)
 	if !ok || strings.TrimSpace(n.Topic.Title) == "" || len(n.Topic.Evidence) == 0 {
 		http.Error(w, "知识条目需要标题和原文依据", 400)
+		return
+	}
+	s, ok = readSessionMessages(w, r, s)
+	if !ok {
 		return
 	}
 	current := stampTopicEvidence([]distill.Topic{n.Topic}, s.Messages)[0]

@@ -2,6 +2,7 @@
 package sessions
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ type Session struct {
 	Updated            string    `json:"updated"`
 	ParentID           string    `json:"parentId"`
 	Messages           []Message `json:"messages"`
+	body               *archivedTranscript
 }
 
 type ScanReport struct {
@@ -72,6 +74,7 @@ type Store struct {
 	disk       map[source]diskCacheEntry
 	diskSize   int
 	diskDirty  bool
+	archive    *transcriptArchive
 }
 
 type source struct {
@@ -125,7 +128,16 @@ func New(home string) *Store {
 func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport) {
 	items, warnings, report := s.ScanReadOnly(extra)
 	for i := range items {
-		items[i].Messages = slices.Clone(items[i].Messages)
+		if items[i].body == nil {
+			items[i].Messages = slices.Clone(items[i].Messages)
+			continue
+		}
+		item, err := items[i].WithMessages(context.Background())
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("read archived transcript: %v", err))
+			continue
+		}
+		items[i] = item
 	}
 	return items, warnings, report
 }
@@ -185,6 +197,18 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 		wg.Wait()
 	}
 	report.FileRefreshTime = time.Since(refreshStarted)
+
+	if s.archive != nil {
+		cold := make([]*cachedFile, 0, len(results))
+		for _, result := range results {
+			cold = append(cold, result.file)
+		}
+		moved, err := s.archive.storeCold(cold, time.Now().AddDate(0, 0, -hotTranscriptDays))
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("store archived transcripts: %v", err))
+		}
+		s.diskDirty = s.diskDirty || moved
+	}
 
 	files := make(map[source]*cachedFile, len(sources))
 	byID := make(map[string]candidate)
@@ -356,7 +380,7 @@ func (c candidate) preferredTo(other candidate) bool {
 	if order := c.updated.Compare(other.updated); order != 0 {
 		return order > 0
 	}
-	if a, b := len(c.session.Messages), len(other.session.Messages); a != b {
+	if a, b := c.session.MessageCount(), other.session.MessageCount(); a != b {
 		return a > b
 	}
 	if c.session.Agent == "codex" {

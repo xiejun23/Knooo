@@ -43,9 +43,12 @@ func (a *app) reportProjects(w http.ResponseWriter, r *http.Request) {
 		if path == "" || seen[key] || archived[item.ID] || !item.MatchesAgent(query["agent"]...) {
 			continue
 		}
-		if slices.ContainsFunc(item.Messages, func(message sessions.Message) bool {
-			return inReviewWindow(message.Timestamp, from, to)
-		}) {
+		active, err := item.HasMessageInPeriod(r.Context(), from, to)
+		if err != nil {
+			http.Error(w, "无法读取会话正文", http.StatusInternalServerError)
+			return
+		}
+		if active {
 			projects = append(projects, reportProject{item.Project, path, item.Platform, item.WSL})
 			seen[key] = true
 		}
@@ -256,9 +259,14 @@ func (a *app) collectReport(r *http.Request, from, to time.Time, layout reportLa
 	var scoped []sessions.Session
 	var scopedIDs []string
 	for _, item := range items {
-		if archived[item.ID] || !inReviewScope(item, query) || !slices.ContainsFunc(item.Messages, func(message sessions.Message) bool {
-			return inReviewWindow(message.Timestamp, from, to)
-		}) {
+		if archived[item.ID] || !inReviewScope(item, query) {
+			continue
+		}
+		active, err := item.HasMessageInPeriod(r.Context(), from, to)
+		if err != nil {
+			return reportCheckpoint{}, err
+		}
+		if !active {
 			continue
 		}
 		scoped = append(scoped, item)
@@ -270,8 +278,16 @@ func (a *app) collectReport(r *http.Request, from, to time.Time, layout reportLa
 	}
 	result := workReport{Title: "工作" + layout.name, Mode: "local", Sections: []reportSection{}, Coverage: reportCoverage{Active: len(scoped)}}
 	var groups []reportFactGroup
-	for _, item := range scoped {
-		checkpoint, valid := cached[item.ID].verified(item.Messages, revisions[item.ID])
+	for _, session := range scoped {
+		previous, exists := cached[session.ID]
+		if !exists {
+			continue
+		}
+		item, err := session.WithMessages(r.Context())
+		if err != nil {
+			return reportCheckpoint{}, err
+		}
+		checkpoint, valid := previous.verified(item.Messages, revisions[item.ID])
 		if !valid {
 			continue
 		}
@@ -287,7 +303,7 @@ func (a *app) collectReport(r *http.Request, from, to time.Time, layout reportLa
 			}
 		}
 		versions := make(map[string]string)
-		group := reportFactGroup{session: item, project: [3]string{item.Platform, item.WSL, projectPath(item)}}
+		group := reportFactGroup{session: session, project: [3]string{item.Platform, item.WSL, projectPath(item)}}
 		for _, topic := range checkpoint.Topics {
 			entry, found := reportTopic(topic, sources, during)
 			if !found || reportNoise(entry) {
