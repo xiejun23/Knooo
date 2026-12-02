@@ -107,7 +107,11 @@ func (s *Store) saveDiskCache(files map[source]*cachedFile) bool {
 		return false
 	}
 	tmpPath := tmp.Name()
-	enc, err := zstd.NewWriter(tmp, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	enc, err := zstd.NewWriter(tmp,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(1<<20),
+	)
 	if err != nil {
 		tmp.Close()
 		_ = os.Remove(tmpPath)

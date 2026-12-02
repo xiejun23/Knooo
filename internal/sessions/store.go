@@ -123,6 +123,15 @@ func New(home string) *Store {
 // Scan reads default locations and any extra directories keyed by agent ID.
 // It returns the current snapshot and non-fatal diagnostics.
 func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport) {
+	items, warnings, report := s.ScanReadOnly(extra)
+	for i := range items {
+		items[i].Messages = slices.Clone(items[i].Messages)
+	}
+	return items, warnings, report
+}
+
+// ScanReadOnly shares immutable message slices with the source cache.
+func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, ScanReport) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -139,7 +148,8 @@ func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport
 		err     error
 	}
 	results := make([]refreshResult, len(sources))
-	workers := min(len(sources), min(max(runtime.GOMAXPROCS(0), 2), 6))
+	// Each active parser can hold a long log line and its decoded payload.
+	workers := min(len(sources), min(max(runtime.GOMAXPROCS(0), 2), 4))
 	if workers <= 1 {
 		for i, discovered := range sources {
 			src := discovered.source
@@ -268,6 +278,7 @@ func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport
 			byID[current.session.ID] = current
 		}
 	}
+	limitRecordCache(files, maxCachedRecords)
 	s.files = files
 	if s.cachePath != "" && (s.diskDirty || len(files) != s.diskSize) {
 		cacheStarted := time.Now()
@@ -322,7 +333,6 @@ func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport
 				}
 			}
 		}
-		session.Messages = slices.Clone(session.Messages)
 		result = append(result, session)
 	}
 	slices.SortFunc(result, func(a, b Session) int {

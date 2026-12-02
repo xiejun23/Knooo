@@ -10,12 +10,16 @@ import (
 	"hash"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
 )
 
-const maxLineBytes = 32 << 20
+const (
+	maxLineBytes     = 32 << 20
+	maxCachedRecords = 32 << 10
+)
 
 type prefixHash interface {
 	hash.Hash
@@ -29,12 +33,33 @@ type cachedFile struct {
 	offset   int64
 	line     int
 	prefix   [sha256.Size]byte
-	records  []record // Parsed records through the last newline.
+	records  []record // Parsed records through the last newline that carry more than activity times.
+	activity recordActivity
 	badRows  int
 	badLines int
 	parsed   candidate
 
 	messageRevision string
+}
+
+func limitRecordCache(files map[source]*cachedFile, budget int) {
+	var retained []*cachedFile
+	for _, file := range files {
+		if cap(file.records) > 0 {
+			retained = append(retained, file)
+		}
+	}
+	slices.SortFunc(retained, func(a, b *cachedFile) int {
+		return b.info.ModTime().Compare(a.info.ModTime())
+	})
+	for _, file := range retained {
+		if cap(file.records) <= budget {
+			budget -= cap(file.records)
+			continue
+		}
+		// A changed file without a reusable prefix is parsed from the beginning.
+		file.records, file.offset = nil, 0
+	}
 }
 
 func (src source) refresh(old *cachedFile) (*cachedFile, error) {
@@ -74,7 +99,7 @@ func (src source) refresh(old *cachedFile) (*cachedFile, error) {
 		if err != nil || !sameSnapshot(info, current) {
 			return nil, fmt.Errorf("%s: file changed during scan", src.path)
 		}
-		next.parsed = src.buildSession(geminiMessages(rows), info.ModTime())
+		next.parsed = src.buildSession(geminiMessages(rows), info.ModTime(), recordActivity{})
 		return next, nil
 	}
 	sum := sha256.New().(prefixHash)
@@ -87,6 +112,7 @@ func (src source) refresh(old *cachedFile) (*cachedFile, error) {
 		}
 		if bytes.Equal(sum.Sum(nil), old.prefix[:]) {
 			next.offset, next.line, next.records, next.badRows = old.offset, old.line, old.records, old.badRows
+			next.activity = old.activity
 		} else {
 			if _, err := file.Seek(0, io.SeekStart); err != nil {
 				return nil, err
@@ -132,7 +158,11 @@ func (src source) refresh(old *cachedFile) (*cachedFile, error) {
 		if !valid {
 			next.badRows++
 		} else if row.kind != "" {
-			next.records = append(next.records, row)
+			if row.activityOnly() {
+				next.activity.add(row.at)
+			} else {
+				next.records = append(next.records, row)
+			}
 		}
 	}
 	current, err := os.Stat(src.path)
@@ -156,7 +186,10 @@ func (src source) refresh(old *cachedFile) (*cachedFile, error) {
 	if src.agent == "gemini" {
 		rows = geminiMessages(rows)
 	}
-	next.parsed = src.buildSession(rows, info.ModTime())
+	next.parsed = src.buildSession(rows, info.ModTime(), next.activity)
+	if compressed {
+		next.records = nil
+	}
 	return next, nil
 }
 

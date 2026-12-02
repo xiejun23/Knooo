@@ -21,6 +21,28 @@ type record struct {
 	gemini                       *geminiChange
 }
 
+func (r record) header() bool {
+	return r.kind == "session" || r.kind == "session_meta"
+}
+
+func (r record) activityOnly() bool {
+	return !r.header() && r.message.Line == 0 && r.id == "" && r.parent == "" &&
+		r.cwd == "" && r.title == "" && r.started.IsZero() && r.gemini == nil
+}
+
+type recordActivity struct {
+	first, last time.Time
+}
+
+func (a *recordActivity) add(at time.Time) {
+	if !at.IsZero() && (a.first.IsZero() || at.Before(a.first)) {
+		a.first = at
+	}
+	if at.After(a.last) {
+		a.last = at
+	}
+}
+
 type utterance struct {
 	Role      string          `json:"role"`
 	Content   json.RawMessage `json:"content"`
@@ -33,6 +55,9 @@ func parseRecord(agent string, line []byte, number int) (record, bool) {
 	}
 	if len(bytes.TrimSpace(line)) == 0 {
 		return record{}, true
+	}
+	if agent == "codex" {
+		return parseCodexRecord(line, number)
 	}
 	if agent == "gemini" {
 		return parseGemini(line, number)
@@ -48,7 +73,6 @@ func parseRecord(agent string, line []byte, number int) (record, bool) {
 		Role      string          `json:"role"`
 		Content   json.RawMessage `json:"content"`
 		Timestamp json.RawMessage `json:"timestamp"`
-		Payload   json.RawMessage `json:"payload"`
 		Message   json.RawMessage `json:"message"`
 		Data      json.RawMessage `json:"data"`
 		Subtype   string          `json:"subtype"`
@@ -78,55 +102,6 @@ func parseRecord(agent string, line []byte, number int) (record, bool) {
 	r := record{kind: e.Type, at: parseTime(e.Timestamp)}
 	var role, text, messageID string
 	switch agent {
-	case "codex":
-		var p struct {
-			Type       string          `json:"type"`
-			ID         string          `json:"id"`
-			ThreadID   string          `json:"thread_id"`
-			ParentID   string          `json:"parent_thread_id"`
-			ForkedFrom string          `json:"forked_from_id"`
-			Cwd        string          `json:"cwd"`
-			Title      string          `json:"title"`
-			Timestamp  json.RawMessage `json:"timestamp"`
-			Source     json.RawMessage `json:"source"`
-			Role       string          `json:"role"`
-			Content    json.RawMessage `json:"content"`
-			Message    json.RawMessage `json:"message"`
-		}
-		if len(e.Payload) != 0 && json.Unmarshal(e.Payload, &p) != nil {
-			return record{}, false
-		}
-		switch e.Type {
-		case "session_meta":
-			var origin struct {
-				Subagent struct {
-					ThreadSpawn struct {
-						ParentID string `json:"parent_thread_id"`
-					} `json:"thread_spawn"`
-				} `json:"subagent"`
-			}
-			// Source is a string for top-level sessions and an object for spawns.
-			_ = json.Unmarshal(p.Source, &origin)
-			r.id = firstNonEmpty(p.ID, p.ThreadID)
-			r.parent = firstNonEmpty(p.ParentID, p.ForkedFrom, origin.Subagent.ThreadSpawn.ParentID)
-			r.cwd, r.title, r.started = p.Cwd, p.Title, parseTime(p.Timestamp)
-		case "turn_context":
-			r.cwd = p.Cwd
-		case "response_item":
-			if p.Type == "message" {
-				role, text, messageID = p.Role, contentText(p.Content), p.ID
-			}
-		case "event_msg":
-			switch p.Type {
-			case "user_message":
-				role, text = "user", contentText(p.Message)
-			case "agent_message":
-				role, text = "assistant", contentText(p.Message)
-			}
-		}
-		if role == "user" {
-			text = stripCodexContext(text)
-		}
 	case "claude":
 		r.id, r.cwd = e.SessionID, e.Cwd
 		r.parent = e.ForkedFrom.SessionID
@@ -228,14 +203,81 @@ func parseRecord(agent string, line []byte, number int) (record, bool) {
 			}
 		}
 	}
-	if (role == "user" || role == "assistant") && strings.TrimSpace(text) != "" {
-		r.message = Message{ID: messageID, Role: role, Text: text, Timestamp: formatTime(r.at), Line: number}
-	}
+	r.setMessage(role, text, messageID, number)
 	if r.at.IsZero() && r.started.IsZero() && r.id == "" && r.cwd == "" && r.title == "" && r.message.Line == 0 &&
 		e.Type != "session" && e.Type != "session_meta" {
 		return record{}, true
 	}
 	return r, true
+}
+
+func parseCodexRecord(line []byte, number int) (record, bool) {
+	var e struct {
+		Type      string          `json:"type"`
+		Timestamp json.RawMessage `json:"timestamp"`
+		Payload   struct {
+			Type       string          `json:"type"`
+			ID         string          `json:"id"`
+			ThreadID   string          `json:"thread_id"`
+			ParentID   string          `json:"parent_thread_id"`
+			ForkedFrom string          `json:"forked_from_id"`
+			Cwd        string          `json:"cwd"`
+			Title      string          `json:"title"`
+			Timestamp  json.RawMessage `json:"timestamp"`
+			Source     json.RawMessage `json:"source"`
+			Role       string          `json:"role"`
+			Content    json.RawMessage `json:"content"`
+			Message    json.RawMessage `json:"message"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &e) != nil || e.Type == "" {
+		return record{}, false
+	}
+	p := e.Payload
+	r := record{kind: e.Type, at: parseTime(e.Timestamp)}
+	var role, text, messageID string
+	switch e.Type {
+	case "session_meta":
+		var origin struct {
+			Subagent struct {
+				ThreadSpawn struct {
+					ParentID string `json:"parent_thread_id"`
+				} `json:"thread_spawn"`
+			} `json:"subagent"`
+		}
+		// Source is a string for top-level sessions and an object for spawns.
+		_ = json.Unmarshal(p.Source, &origin)
+		r.id = firstNonEmpty(p.ID, p.ThreadID)
+		r.parent = firstNonEmpty(p.ParentID, p.ForkedFrom, origin.Subagent.ThreadSpawn.ParentID)
+		r.cwd, r.title, r.started = p.Cwd, p.Title, parseTime(p.Timestamp)
+	case "turn_context":
+		r.cwd = p.Cwd
+	case "response_item":
+		if p.Type == "message" {
+			role, text, messageID = p.Role, contentText(p.Content), p.ID
+		}
+	case "event_msg":
+		switch p.Type {
+		case "user_message":
+			role, text = "user", contentText(p.Message)
+		case "agent_message":
+			role, text = "assistant", contentText(p.Message)
+		}
+	}
+	if role == "user" {
+		text = stripCodexContext(text)
+	}
+	r.setMessage(role, text, messageID, number)
+	if r.activityOnly() && r.at.IsZero() {
+		return record{}, true
+	}
+	return r, true
+}
+
+func (r *record) setMessage(role, text, messageID string, number int) {
+	if (role == "user" || role == "assistant") && strings.TrimSpace(text) != "" {
+		r.message = Message{ID: messageID, Role: role, Text: text, Timestamp: formatTime(r.at), Line: number}
+	}
 }
 
 func contentText(raw json.RawMessage) string {
@@ -327,14 +369,14 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func (src source) buildSession(rows []record, modified time.Time) candidate {
+func (src source) buildSession(rows []record, modified time.Time, activity recordActivity) candidate {
 	s := Session{Agent: src.agent, Path: src.path, Messages: []Message{}}
-	var start, updated, headerTime time.Time
+	var headerTime time.Time
 	var nativeID, parent string
 	var recognized bool
 	var titlePriority int
 	for _, row := range rows {
-		header := row.kind == "session" || row.kind == "session_meta"
+		header := row.header()
 		hasSessionID := src.agent == "claude" || src.agent == "qwen" || src.agent == "workbuddy"
 		if header || hasSessionID {
 			nativeID = firstNonEmpty(nativeID, row.id)
@@ -349,12 +391,7 @@ func (src source) buildSession(rows []record, modified time.Time) candidate {
 		} else {
 			s.Cwd = firstNonEmpty(s.Cwd, row.cwd)
 		}
-		if !row.at.IsZero() && (start.IsZero() || row.at.Before(start)) {
-			start = row.at
-		}
-		if row.at.After(updated) {
-			updated = row.at
-		}
+		activity.add(row.at)
 		if row.title != "" {
 			var priority int
 			switch row.kind {
@@ -396,6 +433,7 @@ func (src source) buildSession(rows []record, modified time.Time) candidate {
 	if src.agent != "pi" && parent != "" && parent != nativeID {
 		s.ParentID = src.agent + ":" + parent
 	}
+	start, updated := activity.first, activity.last
 	if !headerTime.IsZero() {
 		start = headerTime
 	}

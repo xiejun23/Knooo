@@ -311,7 +311,7 @@ func (a *app) scan(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) scanSources(sources map[string][]string, trigger string) {
 	started := time.Now()
-	records, warnings, coverage := a.reader.Scan(sources)
+	records, warnings, coverage := a.reader.ScanReadOnly(sources)
 	slices.SortStableFunc(records, func(x, y sessions.Session) int { return compareTime(y.Updated, x.Updated) })
 	revisions := coverage.MessageRevisions
 	a.mu.Lock()
