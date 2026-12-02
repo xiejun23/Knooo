@@ -71,3 +71,4 @@ done
 if kill -0 "$pid" 2>/dev/null; then echo "Knooo did not quit" >&2; exit 1; fi
 wait "$pid"
 pid=""
+KNOOO_PACKAGED_UPGRADE_EXECUTABLE="$exe" go test -count=1 -run '^TestWorkspaceUpgrade$' ./internal/studio

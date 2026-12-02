@@ -34,6 +34,12 @@ jobs:
         run: go test -race -count=1 ./...
       - if: runner.os == 'Windows'
         run: go build -trimpath -o build/Knooo-windows-x64.exe ./cmd/knooo
+      - if: runner.os == 'Windows'
+        name: Verify legacy workspace upgrade
+        shell: pwsh
+        run: |
+          $env:KNOOO_PACKAGED_UPGRADE_EXECUTABLE = (Resolve-Path 'build/Knooo-windows-x64.exe').Path
+          go test -count=1 -run '^TestWorkspaceUpgrade$' ./internal/studio
 
   macos:
     uses: ./.github/workflows/macos.yml
