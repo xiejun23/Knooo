@@ -39,7 +39,10 @@ jobs:
         shell: pwsh
         run: |
           $env:KNOOO_PACKAGED_UPGRADE_EXECUTABLE = (Resolve-Path 'build/Knooo-windows-x64.exe').Path
-          go test -count=1 -run '^TestWorkspaceUpgrade$' ./internal/studio
+          go test -c -o build/Knooo-workspace-upgrade.test.exe ./internal/studio
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $workspaceCheck = (Resolve-Path 'build/Knooo-workspace-upgrade.test.exe').Path
+          & $workspaceCheck '-test.run=^TestWorkspaceUpgrade$' '-test.v=true'
 
   macos:
     uses: ./.github/workflows/macos.yml
