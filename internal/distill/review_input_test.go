@@ -168,3 +168,54 @@ func TestReviewExcerptsFitEscapedByteBudget(t *testing.T) {
 		t.Fatalf("unexpected log counts: %q", folded)
 	}
 }
+
+func TestReviewFoldsUnderBudgetAndValidatesOriginalEvidence(t *testing.T) {
+	const repeated = "正在检查：复测失败。\n"
+	const result = "我重启复测后，配置还是丢失。"
+	const sentence = "等待配置服务响应。"
+	smallRuns := strings.Repeat("x\nx\ny\ny\n", 20)
+	messages := []Input{
+		{"u1", "user", smallRuns + strings.Repeat(repeated, 30) + result + "\n" + smallRuns + "结束"},
+		{"a1", "assistant", strings.Repeat(sentence, 20) + "已记录。"},
+	}
+	original := slices.Clone(messages)
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		var req struct{ Messages []struct{ Content string } }
+		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Messages) != 2 {
+			http.Error(w, "invalid payload", http.StatusBadRequest)
+			return
+		}
+		reply := fmt.Sprintf(`{"topics":[{"title":"配置复测","problem":"核对配置持久化","status":"open","outcome":"用户反馈：%s","evidence":["u1"]}]}`, result)
+		if requests == 1 {
+			var batch []Input
+			if json.Unmarshal([]byte(req.Messages[1].Content), &batch) != nil || len(batch) != 2 {
+				http.Error(w, "invalid transcript", http.StatusBadRequest)
+				return
+			}
+			want := []Input{
+				{"u1", "user", smallRuns + repeated + "[以上片段共 30 次]\n" + result + "\n" + smallRuns + "结束"},
+				{"a1", "assistant", sentence + "[以上片段共 20 次]\n已记录。"},
+			}
+			if !slices.Equal(batch, want) {
+				t.Errorf("outgoing transcript has %d duplicate log lines and %d repeated sentences, or changed surrounding evidence", strings.Count(batch[0].Text, repeated), strings.Count(batch[1].Text, sentence))
+			}
+			// This complete sentence exists only in the outgoing, annotated transcript.
+			reply = strings.Replace(reply, result, `正在检查：复测失败。\n[以上片段共 30 次]`, 1)
+		}
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, reply)
+	}))
+	defer server.Close()
+	checkpoints := 0
+	err := Review(context.Background(), Config{Provider: "gateway", Model: "test", BaseURL: server.URL}, Model{}, messages, 0, nil, func(next int, topics []Topic) error {
+		checkpoints++
+		if next != len(messages) || len(topics) != 1 || topics[0].UserFeedbackQuote() != result {
+			t.Errorf("invalid checkpoint after fabricated feedback: %d %+v", next, topics)
+		}
+		return nil
+	})
+	if err != nil || requests != 2 || checkpoints != 1 || !slices.Equal(messages, original) {
+		t.Fatalf("requests=%d checkpoints=%d source changed=%t error=%v", requests, checkpoints, !slices.Equal(messages, original), err)
+	}
+}
