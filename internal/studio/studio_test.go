@@ -24,6 +24,40 @@ func isolateSessionEnvironment(t *testing.T) {
 	}
 }
 
+func TestRefreshRetriesUnavailableArchive(t *testing.T) {
+	isolateSessionEnvironment(t)
+	home, data := t.TempDir(), t.TempDir()
+	t.Setenv("PATH", home)
+	t.Setenv("WSL_DISTRO_NAME", "")
+	blocked := filepath.Join(data, "session-bodies.v1.sqlite")
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(sessions.New(home), data, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	readCoverage := func() sessions.ScanReport {
+		var result struct{ Coverage sessions.ScanReport }
+		raw := reviewTestRequest(t, app, http.MethodGet, "/api/sessions", "")
+		if err := json.Unmarshal([]byte(raw), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Coverage
+	}
+	if !readCoverage().ArchiveIncomplete {
+		t.Fatal("workspace did not report the unavailable archive")
+	}
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	reviewTestRequest(t, app, http.MethodPost, "/api/refresh", `{"manual":true}`)
+	if readCoverage().ArchiveIncomplete {
+		t.Fatal("refresh did not retry the archive")
+	}
+}
+
 func TestSessionListDiscoversHistoryWithoutRefresh(t *testing.T) {
 	isolateSessionEnvironment(t)
 	home := t.TempDir()

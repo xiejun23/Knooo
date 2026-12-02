@@ -131,11 +131,6 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
 			db.Close()
 			return nil, err
 		}
-		if reader != nil && data != "" {
-			if err := reader.EnableArchive(); err != nil {
-				a.recordEvent(platformEvent{Area: "scan", Level: "warning", Action: "无法启用历史正文磁盘缓存", Message: err.Error()})
-			}
-		}
 		if id != "" {
 			a.startReview()
 		}
@@ -221,6 +216,13 @@ func (a *app) routes(ui http.Handler, version, changelog string) http.Handler {
 		jsonReply(w, map[string]any{"sessions": items, "warnings": warnings, "sources": sources, "coverage": coverage})
 	})
 	mux.HandleFunc("POST /api/refresh", a.scan)
+	mux.HandleFunc("GET /api/scan-progress", func(w http.ResponseWriter, _ *http.Request) {
+		if a.reader == nil || a.demo {
+			jsonReply(w, sessions.ScanProgress{Phase: "idle"})
+			return
+		}
+		jsonReply(w, a.reader.Progress())
+	})
 	mux.HandleFunc("GET /api/history/search", a.searchHistory)
 	mux.HandleFunc("POST /api/history/archive", a.setHistoryArchive)
 	mux.HandleFunc("GET /api/session", a.detail)
@@ -323,12 +325,21 @@ func (a *app) scan(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) scanSources(sources map[string][]string, trigger string) {
 	started := time.Now()
+	var archiveErr error
+	if a.data != "" {
+		archiveErr = a.reader.EnableArchive()
+	}
 	records, warnings, coverage := a.reader.ScanReadOnly(sources)
+	if archiveErr != nil {
+		coverage.ArchiveIncomplete = true
+		warnings = append(warnings, "无法启用历史正文索引："+archiveErr.Error())
+	}
 	slices.SortStableFunc(records, func(x, y sessions.Session) int { return compareTime(y.Updated, x.Updated) })
 	revisions := coverage.MessageRevisions
 	a.mu.Lock()
 	previousRevisions := a.revisions
 	changed := !maps.Equal(a.revisions, revisions) || !slices.Equal(a.warnings, warnings) ||
+		a.coverage.ArchiveIncomplete != coverage.ArchiveIncomplete ||
 		!slices.Equal(a.coverage.Roots, coverage.Roots) || !slices.Equal(a.coverage.Environments, coverage.Environments)
 	a.sessions, a.warnings, a.sources, a.coverage = records, warnings, sources, coverage
 	a.revisions = revisions

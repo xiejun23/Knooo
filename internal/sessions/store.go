@@ -37,8 +37,9 @@ type Session struct {
 }
 
 type ScanReport struct {
-	Environments []Environment `json:"environments"`
-	Roots        []ScanRoot    `json:"roots"`
+	Environments      []Environment `json:"environments"`
+	Roots             []ScanRoot    `json:"roots"`
+	ArchiveIncomplete bool          `json:"archiveIncomplete,omitempty"`
 
 	MessageRevisions    map[string]string `json:"-"`
 	DiscoveryTime       time.Duration     `json:"-"`
@@ -75,6 +76,7 @@ type Store struct {
 	diskSize   int
 	diskDirty  bool
 	archive    *transcriptArchive
+	progress   progressState
 }
 
 type source struct {
@@ -146,6 +148,8 @@ func (s *Store) Scan(extra map[string][]string) ([]Session, []string, ScanReport
 func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, ScanReport) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.progress.start(scanDiscovering, 0)
+	defer s.progress.start(scanIdle, 0)
 
 	s.ensureDiskCacheLoaded()
 	discoverStarted := time.Now()
@@ -154,6 +158,7 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 	report.DiscoveryTime = time.Since(discoverStarted)
 
 	refreshStarted := time.Now()
+	s.progress.start(scanReading, len(sources))
 	type refreshResult struct {
 		file    *cachedFile
 		changed bool
@@ -171,6 +176,7 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 			}
 			file, changed, err := src.refreshWithDisk(s.files[src], diskPtr)
 			results[i] = refreshResult{file: file, changed: changed, err: err}
+			s.progress.advance()
 		}
 	} else {
 		jobs := make(chan int, len(sources))
@@ -191,6 +197,7 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 					}
 					file, changed, err := src.refreshWithDisk(s.files[src], diskPtr)
 					results[i] = refreshResult{file: file, changed: changed, err: err}
+					s.progress.advance()
 				}
 			}()
 		}
@@ -203,12 +210,14 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 		for _, result := range results {
 			cold = append(cold, result.file)
 		}
-		moved, err := s.archive.storeCold(cold, time.Now().AddDate(0, 0, -hotTranscriptDays))
+		moved, err := s.archive.storeCold(cold, time.Now().AddDate(0, 0, -hotTranscriptDays), &s.progress)
 		if err != nil {
+			report.ArchiveIncomplete = true
 			warnings = append(warnings, fmt.Sprintf("store archived transcripts: %v", err))
 		}
 		s.diskDirty = s.diskDirty || moved
 	}
+	s.progress.start(scanSaving, 0)
 
 	files := make(map[source]*cachedFile, len(sources))
 	byID := make(map[string]candidate)
@@ -309,6 +318,9 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 		if s.saveDiskCache(files) {
 			s.diskDirty = false
 			s.diskSize = len(files)
+		} else if s.archive != nil {
+			report.ArchiveIncomplete = true
+			warnings = append(warnings, "无法保存本地会话索引")
 		}
 		report.CacheWriteTime = time.Since(cacheStarted)
 	}

@@ -282,6 +282,11 @@ kbd { padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; font: i
 .review-onboarding { flex-wrap: wrap; justify-content: space-between; }
 .review-onboarding .settings-actions { margin-top: 0; }
 .feedback.error, .inline-error { color: #8c302c; background: #fff1ee; }
+.scan-activity { display: grid; gap: 7px; margin-block: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.scan-activity-line, .scan-warning { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.scan-activity-line span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.scan-activity progress { display: block; width: 100%; height: 4px; accent-color: var(--blue); }
+.scan-warning { margin-block-start: 12px; }
 .logs-page { container-type: inline-size; }
 .logs-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 12px; margin-bottom: 16px; }
 .logs-time-bar .review-dropdown-panel { z-index: 10; }

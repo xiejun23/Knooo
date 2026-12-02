@@ -32,8 +32,10 @@ type ReaderFocus = {id:string;anchor?:string;tab:'topic'|'raw';evidenceVersion?:
 type OpenSession = (id:string,anchor?:string,tab?:ReaderFocus['tab'],evidenceVersion?:string)=>void;
 type ScanEnvironment = Location & { home?:string; state:string };
 type ScanRoot = Location & AgentSource & { directory:string; state:string; sessions:number };
-type Coverage = { environments:ScanEnvironment[]; roots:ScanRoot[] };
+type Coverage = { environments:ScanEnvironment[]; roots:ScanRoot[]; archiveIncomplete?:boolean };
 type Listing = { sessions: Session[]; warnings: string[] | null; coverage?:Coverage };
+type ScanPhase = 'idle' | 'discovering' | 'reading' | 'indexing' | 'saving';
+type ScanProgress = { phase:ScanPhase; completed:number; total:number };
 
 const launchToken = new URLSearchParams(location.hash.slice(1)).get('open');
 if (launchToken) {
@@ -74,6 +76,43 @@ async function request(path: string, data?: unknown, signal?: AbortSignal): Prom
 
 async function api<T>(path: string, data?: unknown, signal?: AbortSignal): Promise<T> {
  return (await request(path, data, signal)).json();
+}
+
+const scanPhaseLabels: Record<ScanPhase, string> = {
+ idle:'正在准备会话',
+ discovering:'正在查找会话来源',
+ reading:'正在扫描会话文件',
+ indexing:'正在建立历史索引',
+ saving:'正在保存会话索引',
+};
+
+function ScanActivity() {
+ const [progress, setProgress] = useState<ScanProgress>();
+ useEffect(() => {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  async function poll() {
+   try {
+    const next = await api<ScanProgress>('scan-progress', undefined, controller.signal);
+    if (!controller.signal.aborted) setProgress(next);
+   } catch {
+    // The session request still reports errors if the progress request fails.
+   } finally {
+    if (!controller.signal.aborted) timer = setTimeout(poll, 500);
+   }
+  }
+  void poll();
+  return () => { controller.abort(); clearTimeout(timer); };
+ }, []);
+ const label = scanPhaseLabels[progress?.phase ?? 'idle'] ?? scanPhaseLabels.idle;
+ const measured = progress && progress.total > 0 && (progress.phase === 'reading' || progress.phase === 'indexing');
+ return <div className="scan-activity">
+  <div className="scan-activity-line">
+   <strong role="status">{label}</strong>
+   {measured && <span aria-hidden="true">{progress.completed.toLocaleString('zh-CN')} / {progress.total.toLocaleString('zh-CN')}</span>}
+  </div>
+  {measured && <progress aria-label={label} max={progress.total} value={progress.completed}/>}
+ </div>;
 }
 
 function readWindowPin(response: unknown) {
@@ -357,7 +396,12 @@ function App() {
  function search(e:FormEvent) { e.preventDefault();if (!query.trim()) return;setSearched(query.trim());setSearchPosition({scope:'',page:1});navigate('search'); }
  const filter = <div className="filters"><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/><label className="select"><Folder size={16}/><select aria-label="项目" title={selectedProject ? projectOrigin(selectedProject) : '全部项目'} value={selectedProject ? project : ''} onChange={e=>setProject(e.target.value)}><option value="">全部项目</option>{projects.map(([key,session])=><option key={key} value={key}>{session.project} · {projectOrigin(session)}</option>)}</select><ChevronDown size={13}/></label></div>;
  const scanning = refreshing || loadingListing;
- const refreshAction = about?.demo ? undefined : <button className="button secondary" disabled={scanning} onClick={()=>void refresh()}>{refreshing && ready ? <EagleMark flying/> : <RefreshCw size={16}/>} {scanning ? '正在发现会话' : '刷新会话'}</button>;
+ const scanActive = scanning && about?.demo !== true;
+ const refreshAction = about?.demo ? undefined : <button className="button secondary" disabled={scanning} onClick={()=>void refresh()}><RefreshCw size={16}/> 刷新会话</button>;
+ const scanNotice = scanActive ? <ScanActivity/> : listing.coverage?.archiveIncomplete ? <div className="feedback scan-warning">
+  <span role="status">历史索引未完成。会话可以正常浏览。</span>
+  <button type="button" className="button secondary" onClick={()=>void refresh()}>重试索引</button>
+ </div> : null;
  return <div className={`shell ${showReader ? 'with-reader' : ''} ${navCollapsed ? 'nav-compact' : ''}`} style={{gridTemplateColumns:narrow ? undefined : `${displayLeft}px minmax(0,1fr)${showReader ? ` ${displayRight}px` : ''}`}}>
   <aside className="rail" id="navigation" aria-label="主导航">
    {!nativeTitleBar && <button className="brand" aria-label="Knooo 首页" title="Knooo" onClick={()=>navigate('review')}>
@@ -396,18 +440,20 @@ function App() {
    <main className="workspace" id="workspace" data-page={page}>
     {error && <div className="feedback error" role="alert">{error}<button className="icon-button" aria-label="收起提示" onClick={()=>setError('')}><X size={16}/></button></div>}
     {notice && <div className="feedback" role="status"><Check size={16}/>{notice}<button className="icon-button" aria-label="收起提示" onClick={()=>setNotice('')}><X size={16}/></button></div>}
+    {scanActive && page !== 'review' && page !== 'sessions' && scanNotice}
     {page==='review' && <>
      <div className="intro"><div><div className="date-line"><CalendarDays size={15}/>{formatDay(new Date())}</div><h1>工作回顾</h1><p>按项目查看各次会话处理了哪些问题、采取了什么做法，以及结果如何。</p></div>{refreshAction}</div>
      <div className="review-controls"><ReviewDates range={reviewRange} onChange={setReviewRange}/><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/></div>
+     {scanNotice}
      {review ? <WorkReview review={review} selected={reviewProjects} onSelect={setReviewProjects}
       collapsed={collapsedReviewProjects} onCollapse={setCollapsedReviewProjects}
       demo={about?.demo===true} onSettings={()=>openSettings('providers')} onLogs={()=>navigate('logs',true)}
       onBrowse={()=>navigate('sessions')} onSearch={()=>{navigate('search');searchBox.current?.focus();}}
-      onRetry={retryReviewSession} onSaveNote={saveReviewNote} open={open}/> : !error && <EagleLoading label="正在读取工作回顾"/>}
+      onRetry={retryReviewSession} onSaveNote={saveReviewNote} open={open}/> : !error && !scanActive && <EagleLoading label="正在读取工作回顾"/>}
     </>}
     {page==='sessions' && <>
      <Heading title="会话" description={about?.demo ? '示例会话 · 按项目浏览 Agent 历史。' : '自动发现本机 Agent 的会话记录。'} action={refreshAction}/>
-     <SessionLibrary listing={listing} scanning={scanning} selected={focus?.id} open={(id,anchor)=>open(id,anchor,'raw')} reload={loadListing} onError={fail} onNotice={setNotice}/>
+     <SessionLibrary listing={listing} scanning={scanning} scanNotice={scanNotice} selected={focus?.id} open={(id,anchor)=>open(id,anchor,'raw')} reload={loadListing} onError={fail} onNotice={setNotice}/>
     </>}
     {page==='search' && <>
      <Heading title="搜索" description="查找会话原文、标题或来源路径。" action={refreshAction}/>
@@ -925,8 +971,8 @@ type HistoryMatches = Record<string,Match>;
 type HistoryOpen = (id:string, anchor?:string)=>void;
 type HistorySelection = {picked:Set<string>; toggle:(id:string)=>void; busy:boolean};
 
-function SessionLibrary({listing,scanning,selected,open,reload,onError,onNotice}:{
- listing:Listing;scanning:boolean;selected?:string;open:HistoryOpen;reload:()=>Promise<Listing>;onError:(error:unknown)=>void;onNotice:(message:string)=>void;
+function SessionLibrary({listing,scanning,scanNotice,selected,open,reload,onError,onNotice}:{
+ listing:Listing;scanning:boolean;scanNotice:ReactNode;selected?:string;open:HistoryOpen;reload:()=>Promise<Listing>;onError:(error:unknown)=>void;onNotice:(message:string)=>void;
 }) {
  const [storedAgents,setAgents]=useState(()=>(localStorage.getItem('knooo-history-agent') ?? '').split(',').filter(Boolean));
  const [location,setLocation]=useState('');
@@ -1100,7 +1146,8 @@ function SessionLibrary({listing,scanning,selected,open,reload,onError,onNotice}
    {picking && <button className="button primary" disabled={busy || !picked.size} onClick={()=>void archivePicked()}>{busy ? <EagleMark flying/> : archived ? <ArchiveRestore size={16}/> : <Archive size={16}/>} {busy ? archived ? '正在恢复…' : '正在归档…' : `${archived ? '恢复' : '归档'}所选（${picked.size}）`}</button>}
   </div>
   {listing.coverage && <ScanCoverage coverage={listing.coverage} warnings={listing.warnings ?? []}/>}
-  {loading ? <EagleLoading label="正在发现本机会话"/> :
+  {scanNotice}
+  {loading ? !scanNotice && <EagleLoading label="正在发现本机会话"/> :
    searching ? <EagleLoading label="正在搜索会话"/> :
    searchError ? <p className="feedback error" role="alert">{searchError}</p> :
    matchCount>0 ? <SessionHistory key={`${archived}:${activeLocation}:${projectKeyToken}:${key}`} sessions={sessions} environments={listing.coverage?.environments} selected={selected} open={open} matches={matches} selection={selection} expandAll={activeProjects.size > 0}/> :

@@ -123,12 +123,15 @@ func (s *Store) Close() error {
 	return a.db.Close()
 }
 
-func (a *transcriptArchive) storeCold(files []*cachedFile, coldBefore time.Time) (bool, error) {
+func (a *transcriptArchive) storeCold(files []*cachedFile, coldBefore time.Time, progress *progressState) (bool, error) {
 	var cold []*cachedFile
 	for _, file := range files {
 		if file != nil && len(file.parsed.session.Messages) > 0 && file.parsed.updated.Before(coldBefore) {
 			cold = append(cold, file)
 		}
+	}
+	if len(cold) > 0 {
+		progress.start(scanIndexing, len(cold))
 	}
 	// Let bulk imports reuse more SQLite pages, then return to the small reader cache.
 	if len(cold) >= 32 {
@@ -188,6 +191,7 @@ func (a *transcriptArchive) storeCold(files []*cachedFile, coldBefore time.Time)
 			newBodies[revision] = body
 		}
 		pending[file] = body
+		progress.advance()
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
