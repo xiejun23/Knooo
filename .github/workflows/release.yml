@@ -4,17 +4,30 @@ on:
   push:
     tags:
       - 'v[0-9]*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to build again
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22.23.1'
@@ -24,15 +37,25 @@ jobs:
         with:
           go-version: '1.27.4'
       - name: Validate version and extract release notes
+        id: version
         shell: bash
         run: |
           version=$(cat VERSION)
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
-            printf 'Release tag %s must match a valid VERSION (found %s).\n' "$GITHUB_REF_NAME" "$version" >&2
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ || "$RELEASE_TAG" != "v$version" ]]; then
+            printf 'Release tag %s must match a valid VERSION (found %s).\n' "$RELEASE_TAG" "$version" >&2
             exit 1
           fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+            printf 'Run release retries from main.\n' >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            printf 'Release source must belong to origin/main.\n' >&2
+            exit 1
+          fi
+          printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           mkdir -p build
-          bash packaging/release-notes.sh "$GITHUB_REF_NAME" > build/release-notes.md
+          bash packaging/release-notes.sh "$RELEASE_TAG" > build/release-notes.md
       - name: Build frontend and test backend
         run: |
           npm --prefix ui ci --registry=https://registry.npmjs.org --replace-registry-host=always
@@ -131,7 +154,7 @@ jobs:
 
           $env:KNOOO_PACKAGED_UPGRADE_EXECUTABLE = $installed
           $workspaceCheck = Join-Path $PWD 'Knooo-workspace-upgrade.test.exe'
-          & $workspaceCheck -test.run '^TestWorkspaceUpgrade$' -test.v
+          & $workspaceCheck '-test.run=^TestWorkspaceUpgrade$' '-test.v=true'
           if ($LASTEXITCODE -ne 0) { throw 'Old workspace upgrade failed' }
 
           $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S' -PassThru -Wait
@@ -141,10 +164,13 @@ jobs:
           }
 
   macos:
+    needs: build
     uses: ./.github/workflows/macos.yml
+    with:
+      source_ref: ${{ needs.build.outputs.commit }}
 
   publish:
-    needs: [smoke-windows, macos]
+    needs: [build, smoke-windows, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -159,13 +185,21 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
         run: |
+          ref="refs/tags/$RELEASE_TAG"
+          commit=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}" |
+            awk -v ref="$ref" '$2==ref {direct=$1} $2==ref "^{}" {peeled=$1} END {print peeled ? peeled : direct}')
+          if [[ "$commit" != "$RELEASE_COMMIT" ]]; then
+            printf 'Release tag changed during the build.\n' >&2
+            exit 1
+          fi
           sha256sum Knooo-macOS-universal.dmg >> SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
           release_flags=()
-          if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then
+          if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then
             release_flags+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --notes-file release-notes.md "${release_flags[@]}" \
             Knooo-windows-x64.exe Knooo-Setup-windows-x64.exe Knooo-macOS-universal.dmg SHA256SUMS.txt
