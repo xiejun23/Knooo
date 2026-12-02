@@ -427,6 +427,8 @@ kbd { padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; font: i
 .reader-tabs button { display: inline-flex; align-items: center; gap: 6px; min-height: 35px; padding-inline: 6px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted); font-size: 13px; }
 .reader-tabs button[aria-pressed=true] { border-bottom-color: #4c87c4; color: var(--blue); font-weight: 650; }
 .reader-body { overflow: auto; min-height: 0; padding: 13px 15px 24px; scrollbar-gutter: stable; }
+.reader-body[data-transcript] { overflow-anchor: none; }
+.reader-window { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; margin-block: 8px; font-size: 12px; }
 .reader-model { display: grid; gap: 7px; padding: 10px; margin-bottom: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
 .reader-model-heading { display: flex; align-items: center; gap: 6px; color: #3f5875; font-size: 12px; }
 .reader-model-heading .button { margin-left: auto; min-height: 22px; padding-block: 0; font-size: 12px; }

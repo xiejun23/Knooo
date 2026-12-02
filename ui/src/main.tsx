@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChartNoAxesColumnIncreasing, CalendarDays, Check, Cpu, History, Settings, ChevronDown, ChevronRight, CircleHelp, Copy, FileStack, FileText, Folder, FolderGit2, LayoutList, ListChecks, ListTree, MessagesSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Pin, Plus, RefreshCw, ScanText, Search, SlidersHorizontal, SquareTerminal, X } from 'lucide-react';
 import { ModelPicker, SettingsWorkspace, type Connections, type Profile } from './models';
 import { PanelGrip } from './panels';
@@ -21,7 +21,8 @@ type Topic = { title: string; problem: string; approach?:string; outcome: string
 type ReviewEntry = { session:Session; state:'ready'|'queued'|'running'|'cooldown'|'skipped'|'error'|'disabled'; topics?:Topic[]; autoReviewAt?:string };
 type RetryReview = (id:string, incremental:boolean)=>Promise<void>;
 type Review = { connectionId:string; error?:string; settingsError?:boolean; entries:ReviewEntry[] };
-type Detail = { session: Session; topics: Topic[] | null; generated: boolean; staleAnchor?:boolean };
+type Detail = { session: Session; topics: Topic[] | null; generated: boolean; messageCount:number };
+type TranscriptWindow = { session:Session; start:number; total:number; revision:string; staleAnchor:boolean };
 type DistillPlan = { inputBudget:number; outputBudget:number; totalOutputBudget?:number; thinkingBudget?:number; estimatedInput:number; included:number; total:number; shortened:boolean; confirmation:string };
 type Match = { sessionId: string; messageId: string; snippet: string; evidenceVersion?:string };
 type Hit = AgentSource & { sessionId: string; project: string; topic: Topic; matches: Match[]; moreMatches?:string[] };
@@ -1272,6 +1273,92 @@ function HistoryBranch({session, childrenById, selected, open, matches, selectio
  </div>;
 }
 
+function useTranscriptWindow(focus:ReaderFocus, scroller:RefObject<HTMLDivElement | null>) {
+ const [snapshot, setSnapshot] = useState<{key:string;page:TranscriptWindow}>();
+ const [error, setError] = useState('');
+ const [moving, setMoving] = useState(false);
+ const [attempt, setAttempt] = useState(0);
+ const request = useRef<AbortController | null>(null);
+ const moveInProgress = useRef(false);
+ const previousScroll = useRef(0);
+ const restore = useRef<{id:string;top:number;direction:number} | null>(null);
+ const { id, tab, anchor, evidenceVersion } = focus;
+ const key = JSON.stringify([id, anchor, evidenceVersion, attempt]);
+ const page = snapshot?.key === key ? snapshot.page : undefined;
+ useEffect(() => {
+  if (tab !== 'raw') return;
+  const controller = new AbortController();
+  request.current = controller;
+  restore.current = null;
+  moveInProgress.current = false;
+  setMoving(false);
+  setError('');
+  const params = new URLSearchParams({id});
+  if (anchor) params.set('anchor', anchor);
+  if (evidenceVersion) params.set('evidenceVersion', evidenceVersion);
+  api<TranscriptWindow>(`session/messages?${params}`, undefined, controller.signal)
+   .then(next => { if (!controller.signal.aborted) setSnapshot({key,page:next}); })
+   .catch(err => { if (!controller.signal.aborted) setError(err.message); });
+  return () => { controller.abort(); request.current = null; };
+ }, [id, tab, anchor, evidenceVersion, key]);
+ useLayoutEffect(() => {
+  const element = scroller.current;
+  if (tab !== 'raw' || !page || !element) return;
+  const location = restore.current;
+  restore.current = null;
+  if (location) {
+   const message = document.getElementById(location.id);
+   if (message) {
+    element.scrollTop += message.getBoundingClientRect().top - element.getBoundingClientRect().top - location.top;
+   } else {
+    element.scrollTop = location.direction > 0 ? 0 : element.scrollHeight;
+   }
+  } else {
+   element.scrollTop = 0;
+   if (anchor && !page.staleAnchor) document.getElementById(`message-${anchor}`)?.scrollIntoView({block:'nearest'});
+  }
+  previousScroll.current = element.scrollTop;
+ }, [anchor, page, scroller, tab]);
+ const count = page?.session.messages?.length ?? 0;
+ const hasEarlier = !!page && page.start > 0;
+ const hasLater = !!page && page.start + count < page.total;
+ async function move(direction:number) {
+  const controller = request.current;
+  if (!page || !controller || moveInProgress.current || error || (direction < 0 ? !hasEarlier : !hasLater)) return;
+  const offset = Math.max(0, page.start + direction * Math.max(1, Math.floor(count / 2)));
+  const params = new URLSearchParams({id, offset:String(offset), revision:page.revision});
+  moveInProgress.current = true;
+  setMoving(true);
+  try {
+   const next = await api<TranscriptWindow>(`session/messages?${params}`, undefined, controller.signal);
+   if (controller.signal.aborted) return;
+   const element = scroller.current;
+   if (element) {
+    const top = element.getBoundingClientRect().top;
+    const visible = Array.from(element.querySelectorAll('article.message')).find(message => message.getBoundingClientRect().bottom > top);
+    restore.current = {id:visible?.id ?? '', top:visible ? visible.getBoundingClientRect().top - top : 0, direction};
+   }
+   setSnapshot({key,page:{...next,staleAnchor:page.staleAnchor}});
+  } catch (err) {
+   if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '无法读取会话原文');
+  } finally {
+   if (!controller.signal.aborted) {
+    moveInProgress.current = false;
+    setMoving(false);
+   }
+  }
+ }
+ function onScroll() {
+  const element = scroller.current;
+  if (!element) return;
+  const delta = element.scrollTop - previousScroll.current;
+  previousScroll.current = element.scrollTop;
+  if (delta < 0 && element.scrollTop < 60) void move(-1);
+  if (delta > 0 && element.scrollHeight - element.clientHeight - element.scrollTop < 100) void move(1);
+ }
+ return {page, error, count, hasEarlier, hasLater, moving, move, onScroll, retry:()=>setAttempt(n=>n+1)};
+}
+
 function Reader({focus,setFocus,collapsed,close,profile,model,modelPicker,panelGrip,demo,childrenSessions,parent,open}: {
  focus:ReaderFocus;setFocus:(f:ReaderFocus)=>void;collapsed:boolean;close:()=>void;profile?:Profile;model:string;
  modelPicker:(disabled:boolean)=>ReactNode;panelGrip:ReactNode;demo:boolean;childrenSessions:Session[];parent?:Session;
@@ -1284,26 +1371,20 @@ function Reader({focus,setFocus,collapsed,close,profile,model,modelPicker,panelG
  const [saving,setSaving]=useState<string>();
  const [confirm,setConfirm]=useState<DistillPlan>();
  const scroller=useRef<HTMLDivElement>(null);
- const [checkedReference,setCheckedReference] = useState('');
- const reference = focus.evidenceVersion && focus.anchor ? `${focus.anchor}:${focus.evidenceVersion}` : '';
+ const transcript = useTranscriptWindow(focus, scroller);
  useEffect(()=>{
+  if (focus.tab !== 'topic') return;
   const controller = new AbortController();
-  const params = new URLSearchParams({id:focus.id});
-  if (focus.anchor && focus.evidenceVersion) {
-   params.set('anchor',focus.anchor);
-   params.set('evidenceVersion',focus.evidenceVersion);
-  }
+  setError('');
+  const params = new URLSearchParams({id:focus.id,view:'topics'});
   api<Detail>(`session?${params}`,undefined,controller.signal)
-   .then(next=>{if(!controller.signal.aborted) {setDetail(next);setCheckedReference(reference);}})
+   .then(next=>{if(!controller.signal.aborted) setDetail(next);})
    .catch(err=>{if(!controller.signal.aborted) setError(err.message);});
   return ()=>controller.abort();
- },[focus.id,focus.anchor,focus.evidenceVersion,reference]);
- const checked = !reference || reference===checkedReference;
- const activeAnchor = checked && (!reference || !detail?.staleAnchor) ? focus.anchor : undefined;
+ },[focus.id,focus.tab]);
  useEffect(()=>{
-  if (focus.tab==='raw' && activeAnchor && detail) document.getElementById(`message-${activeAnchor}`)?.scrollIntoView({block:'nearest'});
-  else if (scroller.current) scroller.current.scrollTop=0;
- },[focus.tab,activeAnchor,detail]);
+  if (focus.tab==='topic' && scroller.current) scroller.current.scrollTop=0;
+ },[focus.tab,detail]);
  useEffect(()=>{setConfirm(undefined);},[profile?.id,model]);
  function distillRequest() {
   return {id:focus.id,connectionId:demo ? '' : profile?.id,model:demo ? '' : model.trim()};
@@ -1323,14 +1404,32 @@ function Reader({focus,setFocus,collapsed,close,profile,model,modelPicker,panelG
   try{await api('notes',{sessionId:focus.id,topic});setSaved(previous=>[...previous,topic.title]);}
   catch(e){setError((e as Error).message);} finally {setSaving(undefined);}
  }
- const size=detail?.session.messages?.length ?? 0;
- return <aside data-collapsed={collapsed} className="reader" id="session-reader" aria-label="会话阅读器">{panelGrip}<div className="reader-top"><span><MessagesSquare size={17}/> 会话阅读器</span><button className="icon-button" onClick={close} aria-label="收起会话阅读器" title="收起阅读器"><PanelRightClose size={18}/></button></div>{detail && <><div className="reader-intro"><div className="result-source"><AgentBadge source={detail.session}/><span>{detail.session.project}</span><span>{locationLabel(detail.session)}</span></div><h2>{detail.session.title}</h2><div className="reader-meta">{size} 条消息 · {formatTime(detail.session.updated)}</div></div><div className="reader-tabs"><button aria-pressed={focus.tab==='topic'} onClick={()=>setFocus({id:focus.id,tab:'topic'})}><ScanText size={15}/> 主题</button><button aria-pressed={focus.tab==='raw'} onClick={()=>setFocus({id:focus.id,tab:'raw'})}><FileText size={15}/> 原文</button></div></>}
- <div className="reader-body" ref={scroller}>{error && <p className="feedback error" role="alert">{error}</p>}{!detail && !error && <EagleLoading label="正在读取会话"/>}{detail && <details className="source-coverage session-source" open={focus.tab==='raw'}><summary><Folder size={16}/><strong>会话来源</strong><span>{locationLabel(detail.session)}</span></summary><SessionPaths session={detail.session}/></details>}
- {detail && (focus.tab==='raw' ? <>{focus.anchor && checked && (!activeAnchor || !detail.session.messages?.some(m=>m.id===activeAnchor)) && <p className="feedback error" role="status">引用的消息已变更，可浏览当前原文。</p>}{detail.session.messages?.map(m=><article id={`message-${m.id}`} key={m.id} className={`message ${activeAnchor===m.id ? 'highlighted' : ''}`}><div><strong>{m.role==='user' ? '用户' : m.role==='assistant' ? agentName(detail.session) : m.role}</strong><span>{detail.session.agent==='antigravity' ? `步骤 ${m.line}` : `第 ${m.line} 行`} · {formatTime(m.timestamp)}</span></div><p>{m.text}</p></article>)}</>:<>{modelPicker(busy || !!confirm)}<div className="extract-bar"><span className="muted">{detail.generated ? '已保存的主题' : '本地摘录'}</span><button className="button primary" disabled={busy || !!confirm || size===0 || !!profile && (!profile.ready || !model.trim())} onClick={()=>{if(!profile || demo) void generate();else void preview();}}>{busy ? <EagleMark flying/> : <ScanText size={15}/>} {busy ? '正在处理会话…' : detail.generated ? '重新提炼' : '提炼会话'}</button></div>{confirm && <div className="confirm"><p>通过「{profile?.name}」向 <strong>{model}</strong> 发送 {confirm.included} / {confirm.total} 条消息。</p>
+ const raw = transcript.page;
+ const isRaw = focus.tab==='raw';
+ const session = isRaw ? raw?.session : detail?.session;
+ const size = isRaw ? raw?.total ?? 0 : detail?.messageCount ?? 0;
+ const issue = isRaw ? transcript.error : error;
+ const activeAnchor = raw && !raw.staleAnchor ? focus.anchor : undefined;
+ return <aside data-collapsed={collapsed} className="reader" id="session-reader" aria-label="会话阅读器">
+ {panelGrip}<div className="reader-top"><span><MessagesSquare size={17}/> 会话阅读器</span><button className="icon-button" onClick={close} aria-label="收起会话阅读器" title="收起会话阅读器"><PanelRightClose size={18}/></button></div>
+ {session && <><div className="reader-intro"><div className="result-source"><AgentBadge source={session}/><span>{session.project}</span><span>{locationLabel(session)}</span></div><h2>{session.title}</h2><div className="reader-meta">{size} 条消息 · {formatTime(session.updated)}</div></div><div className="reader-tabs"><button aria-pressed={!isRaw} onClick={()=>setFocus({id:focus.id,tab:'topic'})}><ScanText size={15}/> 主题</button><button aria-pressed={isRaw} onClick={()=>setFocus({id:focus.id,tab:'raw'})}><FileText size={15}/> 原文</button></div></>}
+ <div className="reader-body" ref={scroller} data-transcript={isRaw || undefined} onScroll={isRaw ? transcript.onScroll : undefined}>
+ {issue && <div className="feedback error"><span role="alert">{issue}</span>{isRaw && <button type="button" className="button secondary" onClick={transcript.retry}>重新加载原文</button>}</div>}
+ {!session && !issue && <EagleLoading label={isRaw ? "正在读取原文" : "正在读取会话"}/>}
+ {session && <details className="source-coverage session-source" open={isRaw}><summary><Folder size={16}/><strong>会话来源</strong><span>{locationLabel(session)}</span></summary><SessionPaths session={session}/></details>}
+ {isRaw ? raw && <>
+  {raw.staleAnchor && <p className="feedback error" role="status">引用的消息已变更，可浏览当前原文。</p>}
+  {(transcript.hasEarlier || transcript.hasLater) && <div className="reader-window">
+   <span className="muted">第 {raw.start+1}–{raw.start+transcript.count} 条</span>
+   {transcript.hasEarlier && <button className="button secondary" disabled={transcript.moving || !!issue} onClick={()=>void transcript.move(-1)}>加载上一段</button>}
+  </div>}
+  {raw.session.messages?.map(m=><article id={`message-${m.id}`} key={m.id} className={`message ${activeAnchor===m.id ? 'highlighted' : ''}`}><div><strong>{m.role==='user' ? '用户' : m.role==='assistant' ? agentName(raw.session) : m.role}</strong><span>{raw.session.agent==='antigravity' ? `步骤 ${m.line}` : `第 ${m.line} 行`} · {formatTime(m.timestamp)}</span></div><p>{m.text}</p></article>)}
+  {transcript.hasLater && <div className="reader-window"><button className="button secondary" disabled={transcript.moving || !!issue} onClick={()=>void transcript.move(1)}>{transcript.moving ? '正在读取原文…' : '加载下一段'}</button></div>}
+ </> : detail && <>{modelPicker(busy || !!confirm)}<div className="extract-bar"><span className="muted">{detail.generated ? '已保存的主题' : '本地摘录'}</span><button className="button primary" disabled={busy || !!confirm || size===0 || !!profile && (!profile.ready || !model.trim())} onClick={()=>{if(!profile || demo) void generate();else void preview();}}>{busy ? <EagleMark flying/> : <ScanText size={15}/>} {busy ? '正在处理会话…' : detail.generated ? '重新提炼' : '提炼会话'}</button></div>{confirm && <div className="confirm"><p>通过「{profile?.name}」向 <strong>{model}</strong> 发送 {confirm.included} / {confirm.total} 条消息。</p>
  <p>预计输入 {confirm.estimatedInput.toLocaleString()} / {confirm.inputBudget.toLocaleString()} token，输出最多 {(confirm.totalOutputBudget ?? confirm.outputBudget).toLocaleString()} token{confirm.thinkingBudget ? `（正文 ${confirm.outputBudget.toLocaleString()}，思考 ${confirm.thinkingBudget.toLocaleString()}）` : ''}。</p>
  {(confirm.included<confirm.total || confirm.shortened) && <p>超出预算时优先保留近期消息。{confirm.shortened && '最新长消息只发送开头和结尾。'}</p>}
  {profile?.preset==='gateway' && <p>本地网关会按其配置处理请求，可能转发给云模型供应商。</p>}
- <button className="button secondary" onClick={()=>setConfirm(undefined)}>取消</button> <button className="button primary" onClick={()=>void generate()}>发送并提炼</button></div>}{(detail.topics ?? []).map((t,i)=><section className="topic" key={`${t.title}-${i}`}><div className="status-label">{({verified:'已验证',resolved:'已解决',open:'待处理',observed:'原文摘录'} as Record<string,string>)[t.status] ?? t.status}</div><h3>{t.title}</h3>{t.problem && <p>{t.problem}</p>}{t.outcome && <p>{t.outcome}</p>}{t.lesson && <p><strong>可复用经验</strong><br/>{t.lesson}</p>}{t.exercise && <p><strong>学习练习</strong><br/>{t.exercise}</p>}{t.evidenceStale ? <p className="feedback error">原文依据已变更或需要核对，可重新提炼。</p> : <div className="topic-evidence">{(t.evidence ?? []).map((id,j)=><button key={id} className="button secondary" onClick={()=>setFocus({id:focus.id,anchor:id,tab:'raw',evidenceVersion:t.evidenceVersions?.[id]})}>查看依据 {j+1}<ArrowUpRight size={14}/></button>)}</div>}{!t.evidenceStale && t.evidence?.length>0 && <button className="button text-button" disabled={saving!==undefined || saved.includes(t.title)} onClick={()=>void save(t)}>{saving===t.title ? <EagleMark flying/> : saved.includes(t.title) ? <Check size={15}/> : <Plus size={15}/>} {saving===t.title ? '正在保存…' : saved.includes(t.title) ? '已存入知识库' : '存入知识库'}</button>}</section>)}</>)}
+ <button className="button secondary" onClick={()=>setConfirm(undefined)}>取消</button> <button className="button primary" onClick={()=>void generate()}>发送并提炼</button></div>}{(detail.topics ?? []).map((t,i)=><section className="topic" key={`${t.title}-${i}`}><div className="status-label">{({verified:'已验证',resolved:'已解决',open:'待处理',observed:'原文摘录'} as Record<string,string>)[t.status] ?? t.status}</div><h3>{t.title}</h3>{t.problem && <p>{t.problem}</p>}{t.outcome && <p>{t.outcome}</p>}{t.lesson && <p><strong>可复用经验</strong><br/>{t.lesson}</p>}{t.exercise && <p><strong>学习练习</strong><br/>{t.exercise}</p>}{t.evidenceStale ? <p className="feedback error">原文依据已变更或需要核对，可重新提炼。</p> : <div className="topic-evidence">{(t.evidence ?? []).map((id,j)=><button key={id} className="button secondary" onClick={()=>setFocus({id:focus.id,anchor:id,tab:'raw',evidenceVersion:t.evidenceVersions?.[id]})}>查看依据 {j+1}<ArrowUpRight size={14}/></button>)}</div>}{!t.evidenceStale && t.evidence?.length>0 && <button className="button text-button" disabled={saving!==undefined || saved.includes(t.title)} onClick={()=>void save(t)}>{saving===t.title ? <EagleMark flying/> : saved.includes(t.title) ? <Check size={15}/> : <Plus size={15}/>} {saving===t.title ? '正在保存…' : saved.includes(t.title) ? '已存入知识库' : '存入知识库'}</button>}</section>)}</>}
  {parent && <button className="button secondary" onClick={()=>open(parent.id)}><ArrowLeft size={15}/> 父会话</button>}{childrenSessions.length>0 && <section className="children"><h3>子会话</h3>{childrenSessions.map(s=><button key={s.id} className="evidence-link" onClick={()=>open(s.id)}><span>{s.title}</span><ChevronRight size={15}/></button>)}</section>}</div></aside>;
 }
 

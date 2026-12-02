@@ -226,6 +226,7 @@ func (a *app) routes(ui http.Handler, version, changelog string) http.Handler {
 	mux.HandleFunc("GET /api/history/search", a.searchHistory)
 	mux.HandleFunc("POST /api/history/archive", a.setHistoryArchive)
 	mux.HandleFunc("GET /api/session", a.detail)
+	mux.HandleFunc("GET /api/session/messages", a.transcript)
 	mux.HandleFunc("POST /api/distill", a.generate)
 	mux.HandleFunc("GET /api/connections", a.modelConnections)
 	mux.HandleFunc("POST /api/connections", a.setModelConnection)
@@ -389,14 +390,19 @@ func compareTime(x, y string) int {
 }
 
 func (a *app) session(id string) (sessions.Session, bool) {
+	item, _, ok := a.sessionWithRevision(id)
+	return item, ok
+}
+
+func (a *app) sessionWithRevision(id string) (sessions.Session, string, bool) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	for _, item := range a.sessions {
 		if item.ID == id {
-			return item, true
+			return item, a.revisions[id], true
 		}
 	}
-	return sessions.Session{}, false
+	return sessions.Session{}, "", false
 }
 
 func readSessionMessages(w http.ResponseWriter, r *http.Request, item sessions.Session) (sessions.Session, bool) {
@@ -477,6 +483,11 @@ func (a *app) detail(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("anchor")
 		index := slices.IndexFunc(s.Messages, func(m sessions.Message) bool { return m.ID == id })
 		response["staleAnchor"] = index < 0 || messageEvidenceVersion(s.Messages[index]) != version
+	}
+	if r.URL.Query().Get("view") == "topics" {
+		response["messageCount"] = s.MessageCount()
+		s.Messages = nil
+		response["session"] = s
 	}
 	jsonReply(w, response)
 }
