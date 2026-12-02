@@ -396,7 +396,15 @@ function App() {
   document.addEventListener('keydown',shortcut);
   return () => document.removeEventListener('keydown',shortcut);
  },[]);
- function search(e:FormEvent) { e.preventDefault();if (!query.trim()) return;setSearched(query.trim());setSearchPosition({scope:'',page:1});navigate('search'); }
+ function startSearch(value:string) {
+  const term = value.trim();
+  if (!term) return;
+  setQuery(term);
+  setSearched(term);
+  setSearchPosition({scope:'',page:1});
+  navigate('search');
+ }
+ function search(e:FormEvent) { e.preventDefault(); startSearch(query); }
  const filter = <div className="filters"><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/><label className="select"><Folder size={16}/><select aria-label="项目" title={selectedProject ? projectOrigin(selectedProject) : '全部项目'} value={selectedProject ? project : ''} onChange={e=>setProject(e.target.value)}><option value="">全部项目</option>{projects.map(([key,session])=><option key={key} value={key}>{session.project} · {projectOrigin(session)}</option>)}</select><ChevronDown size={13}/></label></div>;
  const scanning = refreshing || loadingListing;
  const scanActive = scanning && about?.demo !== true;
@@ -451,7 +459,7 @@ function App() {
      {review ? <WorkReview review={review} selected={reviewProjects} onSelect={setReviewProjects}
       collapsed={collapsedReviewProjects} onCollapse={setCollapsedReviewProjects}
       demo={about?.demo===true} onSettings={()=>openSettings('providers')} onLogs={()=>navigate('logs',true)}
-      onBrowse={()=>navigate('sessions')} onSearch={()=>{navigate('search');searchBox.current?.focus();}}
+      onBrowse={()=>navigate('sessions')} onSearch={startSearch}
       onRetry={retryReviewSession} onSaveNote={saveReviewNote} open={open}/> : !error && !scanActive && <EagleLoading label="正在读取工作回顾"/>}
     </>}
     {page==='sessions' && <>
@@ -676,10 +684,30 @@ function ReviewSessionBlock({entry,collapsed,onToggle,focusedMode,statusFilter,s
  </article>;
 }
 
+function LocalSearchOnboarding({onSearch,onBrowse,onSettings}:{
+ onSearch:(query:string)=>void;onBrowse:()=>void;onSettings:()=>void;
+}) {
+ const [term, setTerm] = useState('');
+ return <section className="review-onboarding" aria-labelledby="local-search-title">
+  <div>
+   <h2 id="local-search-title">搜索本机会话</h2>
+   <p>输入关键词查找原文。搜索无需配置模型。</p>
+  </div>
+  <form className="onboarding-search" onSubmit={event=>{event.preventDefault();onSearch(term);}}>
+   <label className="onboarding-search-input"><Search size={16}/><input type="search" aria-label="搜索本机会话" placeholder="输入关键词、错误码或文件路径" value={term} onChange={event=>setTerm(event.target.value)}/></label>
+   <button type="submit" className="button primary" disabled={!term.trim()}>搜索</button>
+  </form>
+  <div className="settings-actions">
+   <button type="button" className="button secondary" onClick={onBrowse}>浏览会话</button>
+   <button type="button" className="button text-button" onClick={onSettings}>设置自动回顾 <ArrowRight size={15}/></button>
+  </div>
+ </section>;
+}
+
 function WorkReview({review,selected,onSelect,collapsed,onCollapse,demo,onSettings,onLogs,onBrowse,onSearch,onRetry,onSaveNote,open}: {
  review:Review; selected:Map<string,Session>; onSelect:(next:Map<string,Session>)=>void;
  collapsed:Set<string>; onCollapse:(next:Set<string>)=>void;
- demo:boolean; onSettings:()=>void; onLogs:()=>void; onBrowse:()=>void; onSearch:()=>void;
+ demo:boolean; onSettings:()=>void; onLogs:()=>void; onBrowse:()=>void; onSearch:(query:string)=>void;
  onRetry:RetryReview;
  onSaveNote:(sessionId:string,topic:Topic)=>Promise<void>;
  open:OpenSession;
@@ -756,14 +784,7 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,demo,onSettin
  }
 
  return <>
-  {!demo && !review.connectionId && <div className="feedback review-onboarding">
-   <span>可直接浏览或搜索本机会话。设置默认模型后，Knooo 会自动提炼工作回顾。</span>
-   <div className="settings-actions">
-    <button className="button secondary" onClick={onBrowse}>浏览会话</button>
-    <button className="button secondary" onClick={onSearch}>搜索原文</button>
-    <button className="button secondary" onClick={onSettings}>设置默认模型 <ArrowRight size={15}/></button>
-   </div>
-  </div>}
+  {!demo && !review.connectionId && <LocalSearchOnboarding onSearch={onSearch} onBrowse={onBrowse} onSettings={onSettings}/>}
   {review.error && <div className="feedback error" role="alert"><span>{review.error}</span><div className="filters">
    <button className="button secondary" onClick={onLogs}>查看回顾日志</button>
    {review.settingsError && <button className="button secondary" onClick={onSettings}>检查模型设置</button>}
