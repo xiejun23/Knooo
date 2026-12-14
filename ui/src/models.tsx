@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
  ArrowDown, ArrowLeft, Check, ChevronDown, ChevronRight, CirclePlus, Cpu, Database,
- Download, Eye, EyeOff, Link2, Plug, RefreshCw, Save, Search, Sparkles, Trash2, Upload, X,
+ Download, Eye, EyeOff, Link2, Lock, Plug, RefreshCw, Save, Search, ShieldCheck, Sparkles, Trash2, Upload, X,
 } from 'lucide-react';
+import { formatMoney } from './usage-trend';
 import { ReportFolder } from './report-folder';
 import { EagleMark } from './eagle';
 import { dateValue } from './date-range';
@@ -77,8 +78,8 @@ function ConnectionIcon({ id, size = 18 }: { id: string; size?: number }) {
  </span>;
 }
 
-export function SettingsWorkspace({ section, connections, api, onChange, demo, downloadBackup, onRestore }: {
- section:'providers'|'system'; connections: Connections; api: API; onChange: () => Promise<void>; demo: boolean;
+export function SettingsWorkspace({ section, connections, api, onChange, onBudgetChange, demo, downloadBackup, onRestore }: {
+ section:'providers'|'system'; connections: Connections; api: API; onChange: () => Promise<void>; onBudgetChange?: () => void; demo: boolean;
  downloadBackup: () => Promise<Blob>; onRestore: () => void;
 }) {
  const [reviewConnectionId, setReviewConnectionId] = useState<string | undefined>(demo ? '' : undefined);
@@ -118,7 +119,7 @@ export function SettingsWorkspace({ section, connections, api, onChange, demo, d
    savedMaxAgeDays={reviewMaxAgeDays}
    savedWindowError={reviewWindowError}
    loadError={reviewLoadError}
-   onSavedChange={(id, days) => { setReviewConnectionId(id); setReviewMaxAgeDays(days); setReviewWindowError(''); }}
+   onSavedChange={(id, days) => { setReviewConnectionId(id); setReviewMaxAgeDays(days); setReviewWindowError(''); onBudgetChange?.(); }}
   />
   </ModelSettings> : <div className="system-preferences">
   <DesktopStartupSettings api={api}/>
@@ -283,6 +284,11 @@ export function AutomaticReviewSettings({
  const [internalWindowError, setInternalWindowError] = useState('');
  const [selected, setSelected] = useState('');
  const [maxAgeDays, setMaxAgeDays] = useState<number>(30);
+ const [budgetPeriod, setBudgetPeriod] = useState<'daily' | 'monthly'>('monthly');
+ const [budgetCurrency, setBudgetCurrency] = useState<'CNY' | 'USD'>('CNY');
+ const [budgetAmountText, setBudgetAmountText] = useState<string>('');
+ const [savedBudget, setSavedBudget] = useState<{ amount: number; currency: 'CNY' | 'USD'; period: 'daily' | 'monthly' }>({ amount: 0, currency: 'CNY', period: 'monthly' });
+ const [liveSpend, setLiveSpend] = useState<{ spent: number; currency: 'CNY' | 'USD'; percent: number; health: string; exceeded: boolean }>();
  const [busy, setBusy] = useState(false);
  const [error, setError] = useState('');
  const [status, setStatus] = useState('');
@@ -317,24 +323,67 @@ export function AutomaticReviewSettings({
   }
  }, [controlled, savedConnectionId, savedMaxAgeDays, savedWindowError]);
 
+ useEffect(() => {
+  if (demo) return;
+  const controller = new AbortController();
+  api<{
+   budgetAmount: number;
+   budgetCurrency: 'CNY' | 'USD';
+   budgetPeriod: 'daily' | 'monthly';
+   spentAmount: number;
+   spentCurrency: 'CNY' | 'USD';
+   percent: number;
+   health: string;
+   exceeded: boolean;
+  }>('usage/budget', undefined, controller.signal).then(res => {
+   if (!controller.signal.aborted) {
+    const amount = res.budgetAmount || 0;
+    const currency = res.budgetCurrency || 'CNY';
+    const period = res.budgetPeriod || 'monthly';
+    setSavedBudget({ amount, currency, period });
+    setBudgetCurrency(currency);
+    setBudgetPeriod(period);
+    setBudgetAmountText(amount > 0 ? String(amount) : '');
+    setLiveSpend({
+     spent: res.spentAmount || 0,
+     currency: res.spentCurrency || currency,
+     percent: res.percent || 0,
+     health: res.health || 'idle',
+     exceeded: !!res.exceeded,
+    });
+   }
+  }).catch(() => {});
+  return () => controller.abort();
+ }, [api, demo, saved]);
+
  if (demo) return null;
 
  const enabledProfiles = profiles.filter(profile => !profile.disabled);
  const chosen = profiles.find(profile => profile.id === selected);
  const savedProfile = profiles.find(profile => profile.id === saved);
  const activeRunning = !windowError && !!saved && !!savedProfile && !savedProfile.disabled && savedProfile.ready && !!savedProfile.model;
- const dirty = !!windowError || selected !== saved || (!!selected && maxAgeDays !== savedDays);
+ const parsedBudget = budgetAmountText.trim() === '' ? 0 : Number(budgetAmountText.trim());
+ const budgetDirty = parsedBudget !== savedBudget.amount || budgetCurrency !== savedBudget.currency || budgetPeriod !== savedBudget.period;
+ const dirty = !!windowError || selected !== saved || (!!selected && maxAgeDays !== savedDays) || budgetDirty;
 
  async function save(event: FormEvent) {
   event.preventDefault();
+  if (!Number.isFinite(parsedBudget) || parsedBudget < 0 || parsedBudget > 1000000) {
+   setError('请填写 0 至 1000000 之间的费用额度，留空表示不限。');
+   return;
+  }
   setBusy(true);
   setError('');
   setStatus('');
   try {
    await api('review-settings', { connectionId: selected, maxAgeDays });
+   if (budgetDirty) {
+    await api('usage/settings', { budgetAmount: parsedBudget, budgetCurrency, budgetPeriod });
+    setSavedBudget({ amount: parsedBudget, currency: budgetCurrency, period: budgetPeriod });
+   }
    if (onSavedChange) onSavedChange(selected, maxAgeDays);
    else { setInternalSaved(selected); setInternalDays(maxAgeDays); setInternalWindowError(''); }
-   setStatus(selected ? '自动工作回顾设置已保存。' : '自动工作回顾已关闭。');
+   setStatus(selected ? '自动工作回顾与费用额度已保存。' : '自动工作回顾已关闭。');
   } catch (err) {
    setError(err instanceof Error ? err.message : String(err));
   } finally {
@@ -351,42 +400,116 @@ export function AutomaticReviewSettings({
     : ''
   : '';
 
- return <form className="settings-box auto-review-card" onSubmit={save}>
-  <div className="auto-review-head">
-   <div>
-    <h2>自动工作回顾</h2>
-    <p>启用后，每条会话静默 2 小时才自动提炼。工作回顾页可查看倒计时，也可立即提炼。已保存且有效的回顾会复用，只处理新增消息。{selected && maxAgeDays === 1 && '「今天」也包含静默期在今天才结束的昨晚会话。'}</p>
+ const meterTone = liveSpend?.exceeded || liveSpend?.health === 'red'
+  ? 'red'
+  : liveSpend?.health === 'yellow'
+   ? 'yellow'
+   : 'green';
+ const statusKind = windowError || liveSpend?.exceeded ? 'needs-key' : activeRunning ? 'ready' : 'disabled';
+ const statusLabel = windowError ? '配置异常' : liveSpend?.exceeded ? '已达上限暂停' : activeRunning ? '后台运行中' : '未启用';
+
+ return <form className="settings-box review-guard-panel" onSubmit={save}>
+  <div className="review-guard-head">
+   <div className="review-guard-title">
+    <h2>自动工作回顾与费用护栏</h2>
+    <p>选择用于后台自动提炼的供应商并设定费用上限，触达上限自动暂停，防止费用失控。</p>
    </div>
-   <span className="provider-status" data-status={activeRunning ? 'ready' : 'disabled'}>
+   <span className="provider-status-pill" data-status={statusKind}>
     <span className="provider-status-dot" aria-hidden="true"/>
-    <span>{windowError ? '已暂停' : activeRunning ? '后台运行中' : '未启用'}</span>
+    <span>{statusLabel}</span>
    </span>
   </div>
-  <div className="auto-review-row">
-   <label>
-    <span className="visually-hidden">默认供应商</span>
-    <select value={selected} disabled={busy || saved === undefined} onChange={event => { setSelected(event.target.value); setStatus(''); }}>
-     <option value="">关闭自动回顾</option>
-     {selected && !chosen && <option value={selected}>原供应商已删除</option>}
-     {selected && chosen?.disabled && <option value={selected}>{chosen.name}（已停用）</option>}
-     {enabledProfiles.map(profile => <option key={profile.id} value={profile.id}>
-      {profile.name} · {profile.model || '待设默认模型'}
-     </option>)}
-    </select>
-   </label>
-   {selected && <label className="auto-review-scope">
-    <span className="visually-hidden">自动提炼范围</span>
-    <select value={maxAgeDays} disabled={busy || saved === undefined} aria-label="自动提炼范围" onChange={event => { setMaxAgeDays(Number(event.target.value)); setStatus(''); }}>
-     {reviewScopeOptions.map(option => <option key={option.days} value={option.days}>范围：{option.label}</option>)}
-    </select>
-   </label>}
-   <button type="submit" className="button primary" disabled={busy || saved === undefined || !dirty || !!selected && (!chosen || chosen.disabled || !chosen.ready || !chosen.model)}>
-    {busy ? <EagleMark flying/> : <Save size={15}/>} {selected ? (saved ? '保存回顾设置' : '启用自动回顾') : '关闭自动回顾'}
-   </button>
+
+  <div className="review-guard-grid">
+   <div className="review-guard-col">
+    <div className="review-guard-col-head">
+     <Cpu size={14} aria-hidden="true"/>
+     <h3>自动回顾引擎</h3>
+    </div>
+    <label className="review-guard-field">
+     <span>默认回顾供应商</span>
+     <select value={selected} disabled={busy || saved === undefined} onChange={event => { setSelected(event.target.value); setStatus(''); }}>
+      <option value="">关闭自动回顾（仅本地模式）</option>
+      {selected && !chosen && <option value={selected}>原供应商已删除</option>}
+      {selected && chosen?.disabled && <option value={selected}>{chosen.name}（已停用）</option>}
+      {enabledProfiles.map(profile => <option key={profile.id} value={profile.id}>
+       {profile.name} · {profile.model || '待设默认模型'}
+      </option>)}
+     </select>
+    </label>
+    <label className="review-guard-field">
+     <span>自动提炼范围</span>
+     <select value={maxAgeDays} disabled={busy || saved === undefined || !selected} aria-label="自动提炼范围" onChange={event => { setMaxAgeDays(Number(event.target.value)); setStatus(''); }}>
+      {reviewScopeOptions.map(option => <option key={option.days} value={option.days}>{option.label}</option>)}
+     </select>
+    </label>
+    <p className="review-guard-note">
+     每条会话静默 2 小时后自动提炼，已保存的有效回顾自动复用，仅增量处理新消息。{selected && maxAgeDays === 1 && '「今天」也包含静默期在今天才结束的昨晚会话。'}
+    </p>
+   </div>
+
+   <div className="review-guard-col">
+    <div className="review-guard-col-head">
+     <ShieldCheck size={14} aria-hidden="true"/>
+     <h3>费用额度护栏</h3>
+     {savedBudget.amount > 0 && liveSpend && (
+      <span className={`review-guard-meter-val tone-${meterTone}`}>
+       {savedBudget.period === 'daily' ? '今日' : '本月'} {formatMoney(liveSpend.spent, liveSpend.currency)} / {formatMoney(savedBudget.amount, savedBudget.currency)}
+      </span>
+     )}
+    </div>
+
+    {savedBudget.amount > 0 && liveSpend && (
+     <div className="review-guard-meter" aria-hidden="true">
+      <span className={`review-guard-meter-fill tone-${meterTone}`} style={{ width: `${Math.min(100, liveSpend.percent)}%` }}/>
+     </div>
+    )}
+
+    <div className="review-guard-budget-controls" role="group" aria-label="费用额度上限">
+     <div className="segments review-guard-period" role="group" aria-label="费用额度周期">
+      <button type="button" aria-pressed={budgetPeriod === 'monthly'} disabled={busy} onClick={() => { setBudgetPeriod('monthly'); setStatus(''); }}>每月上限</button>
+      <button type="button" aria-pressed={budgetPeriod === 'daily'} disabled={busy} onClick={() => { setBudgetPeriod('daily'); setStatus(''); }}>每日上限</button>
+     </div>
+     <div className="budget-input-group">
+      <select value={budgetCurrency} disabled={busy} aria-label="费用额度币种" onChange={event => { setBudgetCurrency(event.target.value as 'CNY' | 'USD'); setStatus(''); }}>
+       <option value="CNY">¥ CNY</option>
+       <option value="USD">$ USD</option>
+      </select>
+      <input type="number" min="0" max="1000000" step="0.5" placeholder="留空不限" aria-label="费用额度金额" value={budgetAmountText} disabled={busy} onChange={event => { setBudgetAmountText(event.target.value); setStatus(''); }}/>
+     </div>
+    </div>
+
+    <div className="budget-presets" role="group" aria-label="常用额度预设">
+     {[
+      { label: '¥5', amount: 5, currency: 'CNY' as const },
+      { label: '¥10', amount: 10, currency: 'CNY' as const },
+      { label: '¥30', amount: 30, currency: 'CNY' as const },
+      { label: '$5', amount: 5, currency: 'USD' as const },
+      { label: '不限', amount: 0, currency: budgetCurrency },
+     ].map(preset => {
+      const active = preset.amount === 0
+       ? parsedBudget === 0
+       : parsedBudget === preset.amount && budgetCurrency === preset.currency;
+      return <button key={preset.label} type="button" className="budget-preset-btn" aria-pressed={active} disabled={busy} onClick={() => {
+       if (preset.amount === 0) setBudgetAmountText('');
+       else { setBudgetCurrency(preset.currency); setBudgetAmountText(String(preset.amount)); }
+       setStatus('');
+      }}>{preset.label}</button>;
+     })}
+    </div>
+   </div>
   </div>
+
   {unavailableHint && <p className="provider-hint">{unavailableHint}</p>}
   {displayError && <p className="inline-error" role="alert">{displayError}</p>}
   {status && <p className="inline-note" role="status"><Check size={15}/>{status}</p>}
+
+  <div className="review-guard-foot">
+   <span className="review-guard-trust"><Lock size={13} aria-hidden="true"/>API 密钥仅加密保存在本机，仅直连你配置的服务地址。</span>
+   <button type="submit" className="button primary" disabled={busy || saved === undefined || !dirty || !!selected && (!chosen || chosen.disabled || !chosen.ready || !chosen.model)}>
+    {busy ? <EagleMark flying/> : <Save size={15}/>} {selected ? (saved ? '保存回顾与额度设置' : '启用自动回顾') : '保存设置'}
+   </button>
+  </div>
  </form>;
 }
 
@@ -997,169 +1120,64 @@ export function ModelSettings({
   <header className="provider-section-head">
    <div>
     <h1 id="providers-heading">供应商</h1>
-    <p>接入本机网关、官方模型厂商或中转站，按需启用或停用，供提炼、回顾与工作报告调用。</p>
+    <p>接入本机免费网关、官方模型厂商或中转站，统一供自动回顾、会话提炼与工作报告使用。</p>
    </div>
    <div className="provider-section-stats">
     {savedProfiles.length > 0 && <span className="provider-summary-pill">
      {readyCount} 个就绪{disabledProfiles.length > 0 ? ` · ${disabledProfiles.length} 个已停用` : ''}
     </span>}
+    {!demo && discovery.kind === 'ready' && discoveredItems.length > 0 && <button
+     type="button"
+     className="button secondary"
+     aria-expanded={showImport}
+     onClick={() => { setShowImport(v => !v); if (!showImport) setShowDirectory(false); }}
+    >
+     <Download size={14}/>导入本机配置 ({discoveredItems.length})
+    </button>}
+    {!demo && discovery.kind === 'ready' && discoveredItems.length === 0 && <button
+     type="button"
+     className="button secondary"
+     disabled={!!pending}
+     onClick={refreshDiscovery}
+    >
+     <RefreshCw size={14}/>扫描本机
+    </button>}
     <button
      type="button"
      className="button primary"
      disabled={!!pending || !connections.presets.length}
      onClick={() => { setShowDirectory(v => !v); setShowImport(false); clearFeedback(); }}
     >
-     <CirclePlus size={15}/>添加供应商
+     <CirclePlus size={15}/>{directoryOpen && savedProfiles.length > 0 ? '收起目录' : '添加供应商'}
     </button>
    </div>
   </header>
 
   {demo && <p className="inline-note">演示工作区可预览供应商配置；在正式工作区可保存加密密钥并实际调用模型。</p>}
 
-  {savedProfiles.length > 0 && <div className="provider-toolbar">
-   <div className="provider-search">
-    <Search size={15} aria-hidden="true"/>
-    <input
-     value={rosterQuery}
-     onChange={e => setRosterQuery(e.target.value)}
-     placeholder="查找供应商、域名或默认模型…"
-     aria-label="查找已保存的供应商"
-    />
-    {rosterQuery && <button type="button" className="provider-clear-btn" aria-label="清空查找" onClick={() => setRosterQuery('')}><X size={13}/></button>}
+  {!demo && discovery.kind === 'ready' && discoveredItems.length > 0 && !showImport && (
+   <div className="provider-discovery-callout" role="region" aria-label="本机发现的模型配置">
+    <div className="provider-discovery-copy">
+     <span className="provider-discovery-icon" aria-hidden="true"><Sparkles size={15}/></span>
+     <div>
+      <strong>检测到本机已有 {discoveredItems.length} 项可用模型配置</strong>
+      <p>来自 {[...new Set(discoveredItems.map(item => discoverySourceNames[item.source] ?? item.source))].join('、')}，无需手动复制密钥即可一键导入。</p>
+     </div>
+    </div>
+    <div className="provider-discovery-actions">
+     <button type="button" className="button primary" disabled={!!pending} onClick={() => { setShowImport(true); setShowDirectory(false); }}>
+      查看并导入
+     </button>
+     {discoveredItems.length > 1 && <button type="button" className="button secondary" disabled={!!pending} onClick={() => void importAllDiscovered(discoveredItems)}>
+      {pending === 'import' ? '正在导入…' : '一键全部导入'}
+     </button>}
+    </div>
    </div>
-  </div>}
-
-  {visibleActive.length > 0 ? <div className="provider-roster" role="list" aria-label="已启用的供应商">
-   {visibleActive.map(profile => {
-    const state = providerStatus(profile);
-    const isDefaultReview = reviewConnectionId !== '' && reviewConnectionId === profile.id;
-    const isToggling = pending === 'toggle' && togglingId === profile.id;
-    return <div key={profile.id} className="provider-row" role="listitem">
-     <button type="button" className="provider-row-main" disabled={!!pending} onClick={() => openEditor(profile)}>
-      <ConnectionIcon id={resolveIcon(profile)} size={19}/>
-      <span className="provider-row-copy">
-       <span className="provider-row-title">
-        <strong>{profile.name}</strong>
-        <span className="provider-tag">{providerCategoryLabel(profile)}</span>
-        {reasoningBadgeLabel(profile.reasoningEffort) && <span className="provider-tag">{reasoningBadgeLabel(profile.reasoningEffort)}</span>}
-        {isDefaultReview && <span className="provider-tag is-accent">默认回顾</span>}
-       </span>
-       <small className="provider-row-sub">
-        <span>{displayEndpoint(profile.baseUrl)}</span>
-        <span>·</span>
-        <span>{profile.model || '未设置默认模型'}</span>
-        <span>·</span>
-        <span>{protocolLabels[resolveProtocol(profile)]}</span>
-       </small>
-      </span>
-     </button>
-     <div className="provider-row-right">
-      <span className="provider-status" data-status={state.kind}>
-       <span className="provider-status-dot" aria-hidden="true"/>
-       <span>{state.label}</span>
-      </span>
-      <button
-       type="button"
-       role="switch"
-       aria-checked="true"
-       aria-label={`停用 ${profile.name}`}
-       title={demo ? '演示模式不可修改' : `停用 ${profile.name}`}
-       className="provider-switch"
-       disabled={demo || !!pending}
-       onClick={() => void toggleProvider(profile)}
-      >
-       {isToggling && <span className="visually-hidden">正在更新</span>}
-      </button>
-      <button type="button" className="icon-button provider-row-chevron" aria-label={`配置 ${profile.name}`} disabled={!!pending} onClick={() => openEditor(profile)}>
-       <ChevronRight size={16}/>
-      </button>
-     </div>
-    </div>;
-   })}
-  </div> : savedProfiles.length > 0 && rosterQuery && visibleDisabled.length === 0 ? <div className="empty provider-empty-card">
-   <h3>没有匹配的供应商</h3>
-   <p>试试更换关键词，或清空查找条件。</p>
-   <button type="button" className="button secondary" onClick={() => setRosterQuery('')}>清空查找</button>
-  </div> : savedProfiles.length === 0 ? <div className="empty provider-empty-card">
-   <span className="empty-icon"><Cpu size={20}/></span>
-   <h3>尚未接入供应商</h3>
-   <p>从下方选择本机网关（如 Magpie、Ollama）或云端模型厂商，也可以直接粘贴地址与密钥快速配置。</p>
-  </div> : null}
-
-  {visibleDisabled.length > 0 && <div className="provider-disabled-group">
-   <button type="button" className="provider-disabled-toggle" aria-expanded={showDisabled || !!rosterQuery} onClick={() => setShowDisabled(v => !v)}>
-    {showDisabled || rosterQuery ? <ChevronDown size={15}/> : <ChevronRight size={15}/>}
-    <span>已停用的供应商</span>
-    <span className="provider-disabled-count">{visibleDisabled.length}</span>
-   </button>
-   {(showDisabled || !!rosterQuery) && <div className="provider-roster is-disabled" role="list" aria-label="已停用的供应商">
-    {visibleDisabled.map(profile => <div key={profile.id} className="provider-row" role="listitem">
-     <button type="button" className="provider-row-main" disabled={!!pending} onClick={() => openEditor(profile)}>
-      <ConnectionIcon id={resolveIcon(profile)} size={19}/>
-      <span className="provider-row-copy">
-       <span className="provider-row-title">
-        <strong>{profile.name}</strong>
-        <span className="provider-tag">已停用</span>
-        <span className="provider-tag">{providerCategoryLabel(profile)}</span>
-       </span>
-       <small className="provider-row-sub">
-        <span>{displayEndpoint(profile.baseUrl)}</span>
-        <span>·</span>
-        <span>{profile.model || '未设置默认模型'}</span>
-       </small>
-      </span>
-     </button>
-     <div className="provider-row-right">
-      <span className="provider-status" data-status="disabled">
-       <span className="provider-status-dot" aria-hidden="true"/>
-       <span>{profile.hasKey ? '密钥已保留' : '已停用'}</span>
-      </span>
-      <button
-       type="button"
-       role="switch"
-       aria-checked="false"
-       aria-label={`启用 ${profile.name}`}
-       title={demo ? '演示模式不可修改' : `启用 ${profile.name}`}
-       className="provider-switch"
-       disabled={demo || !!pending}
-       onClick={() => void toggleProvider(profile)}
-      />
-      <button type="button" className="icon-button provider-row-chevron" aria-label={`配置 ${profile.name}`} disabled={!!pending} onClick={() => openEditor(profile)}>
-       <ChevronRight size={16}/>
-      </button>
-     </div>
-    </div>)}
-   </div>}
-  </div>}
-
-  <div className="provider-footer-bar">
-   <button
-    type="button"
-    className="button text-button provider-footer-add"
-    disabled={!!pending || !connections.presets.length}
-    onClick={() => { setShowDirectory(v => !v); setShowImport(false); }}
-   >
-    <CirclePlus size={15}/>{directoryOpen && savedProfiles.length > 0 ? '收起供应商目录' : '添加供应商'}
-   </button>
-
-   {!demo && <div className="provider-footer-right">
-    {discovery.kind === 'loading' && <span className="muted">正在扫描本机配置…</span>}
-    {discovery.kind === 'error' && <button type="button" className="button text-button" onClick={refreshDiscovery}>
-     本机扫描失败，点击重试
-    </button>}
-    {discovery.kind === 'ready' && discoveredItems.length > 0 && <button
-     type="button"
-     className="button secondary provider-import-trigger"
-     aria-expanded={showImport}
-     onClick={() => { setShowImport(v => !v); if (!showImport) setShowDirectory(false); }}
-    >
-     <Download size={14}/>导入本地配置（{discoveredItems.length}）
-    </button>}
-    {discovery.kind === 'ready' && discoveredItems.length === 0 && <button type="button" className="button text-button" disabled={!!pending} onClick={refreshDiscovery}>
-     <RefreshCw size={13}/>扫描本机配置
-    </button>}
-   </div>}
-  </div>
+  )}
+  {!demo && discovery.kind === 'error' && <p className="inline-error provider-feedback" role="alert">
+   本机配置扫描失败
+   <button type="button" className="button text-button" onClick={refreshDiscovery}>重试</button>
+  </p>}
 
   {error && <p className="inline-error provider-feedback" role="alert">{error}</p>}
   {status && <p className="inline-note provider-feedback" role="status"><Check size={15}/>{status}</p>}
@@ -1196,6 +1214,120 @@ export function ModelSettings({
     </li>)}
    </ul> : <p className="provider-empty-inline">当前没有未导入的本机配置。</p>}
   </section>}
+
+  {savedProfiles.length > 0 && <div className="provider-roster-block">
+   {savedProfiles.length > 3 && <div className="provider-toolbar">
+    <div className="provider-search">
+     <Search size={15} aria-hidden="true"/>
+     <input
+      value={rosterQuery}
+      onChange={e => setRosterQuery(e.target.value)}
+      placeholder="查找供应商、域名或默认模型…"
+      aria-label="查找已保存的供应商"
+     />
+     {rosterQuery && <button type="button" className="provider-clear-btn" aria-label="清空查找" onClick={() => setRosterQuery('')}><X size={13}/></button>}
+    </div>
+   </div>}
+
+   {visibleActive.length > 0 ? <div className="provider-roster" role="list" aria-label="已启用的供应商">
+    {visibleActive.map(profile => {
+     const state = providerStatus(profile);
+     const isDefaultReview = reviewConnectionId !== '' && reviewConnectionId === profile.id;
+     const isToggling = pending === 'toggle' && togglingId === profile.id;
+     return <div key={profile.id} className="provider-row" role="listitem">
+      <button type="button" className="provider-row-main" disabled={!!pending} onClick={() => openEditor(profile)}>
+       <ConnectionIcon id={resolveIcon(profile)} size={20}/>
+       <span className="provider-row-copy">
+        <span className="provider-row-title">
+         <strong>{profile.name}</strong>
+         <span className="provider-tag">{providerCategoryLabel(profile)}</span>
+         {reasoningBadgeLabel(profile.reasoningEffort) && <span className="provider-tag">{reasoningBadgeLabel(profile.reasoningEffort)}</span>}
+         {isDefaultReview && <span className="provider-tag is-accent">默认回顾</span>}
+        </span>
+        <small className="provider-row-sub">
+         <span>{displayEndpoint(profile.baseUrl)}</span>
+         <span>·</span>
+         <span>{profile.model || '未设置默认模型'}</span>
+         <span>·</span>
+         <span>{protocolLabels[resolveProtocol(profile)]}</span>
+        </small>
+       </span>
+      </button>
+      <div className="provider-row-right">
+       <span className="provider-status-pill" data-status={state.kind}>
+        <span className="provider-status-dot" aria-hidden="true"/>
+        <span>{state.label}</span>
+       </span>
+       <button
+        type="button"
+        role="switch"
+        aria-checked="true"
+        aria-label={`停用 ${profile.name}`}
+        title={demo ? '演示模式不可修改' : `停用 ${profile.name}`}
+        className="provider-switch"
+        disabled={demo || !!pending}
+        onClick={() => void toggleProvider(profile)}
+       >
+        {isToggling && <span className="visually-hidden">正在更新</span>}
+       </button>
+       <button type="button" className="icon-button provider-row-chevron" aria-label={`配置 ${profile.name}`} disabled={!!pending} onClick={() => openEditor(profile)}>
+        <ChevronRight size={16}/>
+       </button>
+      </div>
+     </div>;
+    })}
+   </div> : rosterQuery && visibleDisabled.length === 0 ? <div className="empty provider-empty-card">
+    <h3>没有匹配的供应商</h3>
+    <p>试试更换关键词，或清空查找条件。</p>
+    <button type="button" className="button secondary" onClick={() => setRosterQuery('')}>清空查找</button>
+   </div> : null}
+
+   {visibleDisabled.length > 0 && <div className="provider-disabled-group">
+    <button type="button" className="provider-disabled-toggle" aria-expanded={showDisabled || !!rosterQuery} onClick={() => setShowDisabled(v => !v)}>
+     {showDisabled || rosterQuery ? <ChevronDown size={15}/> : <ChevronRight size={15}/>}
+     <span>已停用的供应商</span>
+     <span className="provider-disabled-count">{visibleDisabled.length}</span>
+    </button>
+    {(showDisabled || !!rosterQuery) && <div className="provider-roster is-disabled" role="list" aria-label="已停用的供应商">
+     {visibleDisabled.map(profile => <div key={profile.id} className="provider-row" role="listitem">
+      <button type="button" className="provider-row-main" disabled={!!pending} onClick={() => openEditor(profile)}>
+       <ConnectionIcon id={resolveIcon(profile)} size={20}/>
+       <span className="provider-row-copy">
+        <span className="provider-row-title">
+         <strong>{profile.name}</strong>
+         <span className="provider-tag">已停用</span>
+         <span className="provider-tag">{providerCategoryLabel(profile)}</span>
+        </span>
+        <small className="provider-row-sub">
+         <span>{displayEndpoint(profile.baseUrl)}</span>
+         <span>·</span>
+         <span>{profile.model || '未设置默认模型'}</span>
+        </small>
+       </span>
+      </button>
+      <div className="provider-row-right">
+       <span className="provider-status-pill" data-status="disabled">
+        <span className="provider-status-dot" aria-hidden="true"/>
+        <span>{profile.hasKey ? '密钥已保留' : '已停用'}</span>
+       </span>
+       <button
+        type="button"
+        role="switch"
+        aria-checked="false"
+        aria-label={`启用 ${profile.name}`}
+        title={demo ? '演示模式不可修改' : `启用 ${profile.name}`}
+        className="provider-switch"
+        disabled={demo || !!pending}
+        onClick={() => void toggleProvider(profile)}
+       />
+       <button type="button" className="icon-button provider-row-chevron" aria-label={`配置 ${profile.name}`} disabled={!!pending} onClick={() => openEditor(profile)}>
+        <ChevronRight size={16}/>
+       </button>
+      </div>
+     </div>)}
+    </div>}
+   </div>}
+  </div>}
 
   {children}
   {directoryOpen && <ProviderDirectory

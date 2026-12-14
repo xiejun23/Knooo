@@ -517,6 +517,10 @@ func (a *app) processReviews(ctx context.Context, scan bool) {
 		a.reviewFailure(ctx, "请先为连接保存默认模型 ID", true)
 		return
 	}
+	if budget, err := a.usageBudgetStatus(ctx, time.Now()); err == nil && budget.Exceeded && !budget.Free {
+		a.reviewFailure(ctx, budgetExceededMessage(budget), false)
+		return
+	}
 	if scan && a.reader != nil {
 		a.refresh.Lock()
 		a.scanSources(a.sources, "auto")
