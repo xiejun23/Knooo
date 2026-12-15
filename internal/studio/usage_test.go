@@ -457,3 +457,87 @@ func TestUsageConnectionFilterTrendCostAndSettings(t *testing.T) {
 		t.Fatalf("connections list should remain unfiltered for dropdown: %+v", filtered.Connections)
 	}
 }
+
+func TestUsageBudgetHealthAndGuard(t *testing.T) {
+	a, err := New(nil, t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// 1. Unconfigured model starts in idle state.
+	var budget usageBudget
+	if err := json.Unmarshal(usageRequest(t, a, "GET", "/api/usage/budget", "", http.StatusOK), &budget); err != nil {
+		t.Fatal(err)
+	}
+	if budget.Configured || budget.Health != "idle" || budget.Exceeded {
+		t.Fatalf("expected idle unconfigured budget, got %+v", budget)
+	}
+
+	// 2. Save a paid review connection and verify unbounded -> green -> yellow -> red transitions.
+	profile := modelConnection{
+		ID:      "AAAAAAAAAAAAAAAAAAAAAAAAAA",
+		Preset:  "deepseek",
+		Name:    "DeepSeek",
+		BaseURL: "https://api.deepseek.com",
+		Model:   "deepseek-chat",
+	}
+	saved, _, err := a.saveModelConnection(profile, "sk-test-key", false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO settings(name, content) VALUES('review_model', ?) ON CONFLICT(name) DO UPDATE SET content=excluded.content`, saved.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := json.Unmarshal(usageRequest(t, a, "GET", "/api/usage/budget", "", http.StatusOK), &budget); err != nil {
+		t.Fatal(err)
+	}
+	if !budget.Configured || budget.Health != "unbounded" || budget.Model != "deepseek-chat" {
+		t.Fatalf("expected configured unbounded budget, got %+v", budget)
+	}
+
+	// Invalid budget rejected.
+	usageRequest(t, a, "POST", "/api/usage/settings", `{"budgetAmount":-5,"budgetCurrency":"CNY","budgetPeriod":"monthly"}`, http.StatusBadRequest)
+	usageRequest(t, a, "POST", "/api/usage/settings", `{"budgetAmount":10,"budgetCurrency":"EUR","budgetPeriod":"monthly"}`, http.StatusBadRequest)
+
+	// Set monthly budget = 10 CNY, exchange rate = 7.2 (default).
+	usageRequest(t, a, "POST", "/api/usage/settings", `{"budgetAmount":10,"budgetCurrency":"CNY","budgetPeriod":"monthly"}`, http.StatusOK)
+
+	// Record $0.50 -> ¥3.60 (36%) -> green.
+	reported := 0.50
+	a.recordUsage("ds-1", "DeepSeek", distill.Usage{Model: "deepseek-chat", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
+	if err := json.Unmarshal(usageRequest(t, a, "GET", "/api/usage/budget", "", http.StatusOK), &budget); err != nil {
+		t.Fatal(err)
+	}
+	if budget.Health != "green" || budget.Exceeded || math.Abs(budget.Percent-36.0) > 0.2 {
+		t.Fatalf("expected green ~36%%, got %+v", budget)
+	}
+
+	// Record another $0.50 -> ¥7.20 (72%) -> yellow.
+	a.recordUsage("ds-1", "DeepSeek", distill.Usage{Model: "deepseek-chat", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
+	if err := json.Unmarshal(usageRequest(t, a, "GET", "/api/usage/budget", "", http.StatusOK), &budget); err != nil {
+		t.Fatal(err)
+	}
+	if budget.Health != "yellow" || budget.Exceeded || math.Abs(budget.Percent-72.0) > 0.2 {
+		t.Fatalf("expected yellow ~72%%, got %+v", budget)
+	}
+
+	// Record another $0.50 -> ¥10.80 (108%) -> red & exceeded.
+	a.recordUsage("ds-1", "DeepSeek", distill.Usage{Model: "deepseek-chat", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
+	if err := json.Unmarshal(usageRequest(t, a, "GET", "/api/usage/budget", "", http.StatusOK), &budget); err != nil {
+		t.Fatal(err)
+	}
+	if budget.Health != "red" || !budget.Exceeded || budget.Percent < 100 {
+		t.Fatalf("expected red exceeded budget, got %+v", budget)
+	}
+
+	// Verify processReviews halts cleanly with a budget message when exceeded.
+	a.processReviews(t.Context(), false)
+	a.review.Lock()
+	msg := a.review.message
+	a.review.Unlock()
+	if !strings.Contains(msg, "费用额度上限") {
+		t.Fatalf("expected review budget guard message, got %q", msg)
+	}
+}

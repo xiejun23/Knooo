@@ -234,6 +234,7 @@ func (a *app) routes(ui http.Handler, version, changelog string) http.Handler {
 	mux.HandleFunc("POST /api/connections/discovery", a.importModelConnection)
 	mux.HandleFunc("POST /api/models", a.providerModels)
 	mux.HandleFunc("GET /api/usage", a.usageDashboard)
+	mux.HandleFunc("GET /api/usage/budget", a.usageBudget)
 	mux.HandleFunc("POST /api/usage/price", a.setUsagePrice)
 	mux.HandleFunc("POST /api/usage/settings", a.setUsageSettings)
 	mux.HandleFunc("GET /api/search", a.search)

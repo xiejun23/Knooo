@@ -21,7 +21,14 @@ type Currency = 'USD' | 'CNY';
 type Price = { currency: Currency; input: number; output: number; cacheRead: number | null; cacheWrite: number | null };
 type Estimate = { currency: Currency; source: string; count: number; amount: number };
 type ConnectionOption = { id: string; name: string };
-type UsageSettings = { displayCurrency: DisplayCurrency; usdToCny: number };
+type BudgetPeriod = 'daily' | 'monthly';
+type UsageSettings = {
+ displayCurrency: DisplayCurrency;
+ usdToCny: number;
+ budgetAmount?: number;
+ budgetCurrency?: Currency;
+ budgetPeriod?: BudgetPeriod;
+};
 type UsageRow = {
  connectionId: string;
  connectionName: string;
@@ -325,6 +332,9 @@ function FxPanel({
 }) {
  const [displayCurrency, setDisplayCurrency] = useState<DisplayCurrency>(settings.displayCurrency);
  const [rateText, setRateText] = useState(String(settings.usdToCny));
+ const [budgetPeriod, setBudgetPeriod] = useState<BudgetPeriod>(settings.budgetPeriod ?? 'monthly');
+ const [budgetCurrency, setBudgetCurrency] = useState<Currency>(settings.budgetCurrency ?? 'CNY');
+ const [budgetText, setBudgetText] = useState(settings.budgetAmount && settings.budgetAmount > 0 ? String(settings.budgetAmount) : '');
  const [saving, setSaving] = useState(false);
  const [error, setError] = useState('');
 
@@ -335,20 +345,32 @@ function FxPanel({
    setError('请填写 0.01 至 1000 之间的汇率数值。');
    return;
   }
+  const trimmedBudget = budgetText.trim();
+  const budgetAmount = trimmedBudget === '' ? 0 : Number(trimmedBudget);
+  if (!Number.isFinite(budgetAmount) || budgetAmount < 0 || budgetAmount > 1000000) {
+   setError('请填写 0 至 1000000 之间的费用额度，留空表示不设上限。');
+   return;
+  }
   setSaving(true);
   setError('');
   try {
-   const saved = await api<UsageSettings>('usage/settings', { displayCurrency, usdToCny: rate });
+   const saved = await api<UsageSettings>('usage/settings', {
+    displayCurrency,
+    usdToCny: rate,
+    budgetAmount,
+    budgetCurrency,
+    budgetPeriod,
+   });
    onSaved(saved);
    onClose();
   } catch (err) {
-   setError(err instanceof Error ? err.message : '无法保存币种与汇率设置');
+   setError(err instanceof Error ? err.message : '无法保存币种与额度设置');
    setSaving(false);
   }
  }
 
  return (
-  <form className="usage-fx-panel" onSubmit={submit} aria-label="币种与汇率设置">
+  <form className="usage-fx-panel" onSubmit={submit} aria-label="币种、汇率与费用额度设置">
    <div className="usage-fx-row">
     <label>
      汇总展示方式
@@ -368,6 +390,31 @@ function FxPanel({
       value={rateText}
       onChange={e => setRateText(e.target.value)}
      />
+    </label>
+    <label>
+     额度周期
+     <select value={budgetPeriod} onChange={e => setBudgetPeriod(e.target.value as BudgetPeriod)}>
+      <option value="monthly">每月额度</option>
+      <option value="daily">每日额度</option>
+     </select>
+    </label>
+    <label>
+     额度上限（{budgetCurrency === 'CNY' ? '¥' : '$'}）
+     <div style={{ display: 'flex', gap: 6 }}>
+      <select aria-label="额度币种" value={budgetCurrency} onChange={e => setBudgetCurrency(e.target.value as Currency)} style={{ width: 78 }}>
+       <option value="CNY">CNY ¥</option>
+       <option value="USD">USD $</option>
+      </select>
+      <input
+       type="number"
+       min="0"
+       max="1000000"
+       step="0.5"
+       placeholder="不限"
+       value={budgetText}
+       onChange={e => setBudgetText(e.target.value)}
+      />
+     </div>
     </label>
     <div className="usage-fx-actions">
      <button className="button primary" type="submit" disabled={saving}>{saving ? '保存中…' : '应用'}</button>
@@ -679,7 +726,7 @@ function UsageContent({
  );
 }
 
-export function UsageDashboard({ api, onSettings }: { api: Api; onSettings: () => void }) {
+export function UsageDashboard({ api, onSettings, onBudgetChange }: { api: Api; onSettings: () => void; onBudgetChange?: () => void }) {
  const [days, setDays] = useState<number>(7);
  const [connectionId, setConnectionId] = useState<string>('');
  const [refresh, setRefresh] = useState(0);
@@ -715,11 +762,14 @@ export function UsageDashboard({ api, onSettings }: { api: Api; onSettings: () =
   return () => controller.abort();
  }, [api, days, connectionId, refresh]);
 
- const settings = data?.settings ?? { displayCurrency: 'auto' as DisplayCurrency, usdToCny: 7.2 };
+ const settings = data?.settings ?? { displayCurrency: 'auto' as DisplayCurrency, usdToCny: 7.2, budgetAmount: 0, budgetCurrency: 'CNY' as Currency, budgetPeriod: 'monthly' as BudgetPeriod };
  const connections = data?.connections ?? [];
- const fxLabel = settings.displayCurrency === 'auto'
+ const budgetTag = settings.budgetAmount && settings.budgetAmount > 0
+  ? ` · ${settings.budgetPeriod === 'daily' ? '日' : '月'}限 ${formatMoney(settings.budgetAmount, settings.budgetCurrency ?? 'CNY')}`
+  : '';
+ const fxLabel = (settings.displayCurrency === 'auto'
   ? `原币种 · 1:${settings.usdToCny}`
-  : `折合 ${settings.displayCurrency} · 1:${settings.usdToCny}`;
+  : `折合 ${settings.displayCurrency} · 1:${settings.usdToCny}`) + budgetTag;
 
  return (
   <div className="usage-page">
@@ -786,7 +836,10 @@ export function UsageDashboard({ api, onSettings }: { api: Api; onSettings: () =
     <FxPanel
      settings={settings}
      api={api}
-     onSaved={next => setData(prev => (prev ? { ...prev, settings: next } : prev))}
+     onSaved={next => {
+      setData(prev => (prev ? { ...prev, settings: next } : prev));
+      onBudgetChange?.();
+     }}
      onClose={() => setShowFx(false)}
     />
    )}

@@ -10,6 +10,7 @@ import { AboutContent, UpdateButton, type About, type Update, type UpdateActivit
 import { DateRangePicker, ReviewDropdown, dateValue, dayStart, rangeLabel, type DateInterval } from './date-range';
 import { PlatformLogs } from './logs';
 import { UsageDashboard } from './usage';
+import { BudgetHealthRing, type UsageBudget } from './budget-ring';
 import { ReportEntry, ReportHistory, type HistoryReport } from './report-history';
 import { ReportDocument, type WorkReport } from './report-document';
 
@@ -148,10 +149,15 @@ function App() {
  const updateBusy = useRef(false);
  const [listing, setListing] = useState<Listing>({sessions:[],warnings:null});
  const [reviewRange,setReviewRange] = useState<ReviewRange>(1);
+ const [autoRangeNotice,setAutoRangeNotice] = useState<number|null>(null);
+ const autoAdjustedRange = useRef(false);
  const [reviewProjects,setReviewProjects] = useState<Map<string,Session>>(()=>new Map());
  const [collapsedReviewProjects,setCollapsedReviewProjects] = useState<Set<string>>(()=>new Set());
  const [review, setReview] = useState<Review>();
  const [reviewTick, setReviewTick] = useState(0);
+ const [guideDrawerOpen, setGuideDrawerOpen] = useState(false);
+ const [budget, setBudget] = useState<UsageBudget>();
+ const [budgetTick, setBudgetTick] = useState(0);
  const [project, setProject] = useState('');
  const [storedAgents, setAgents] = useState<string[]>([]);
  const [query, setQuery] = useState('');
@@ -330,6 +336,36 @@ function App() {
   void poll();
   return ()=>{controller.abort();clearTimeout(timer);};
  },[page,reviewRange,selectedAgents,listing,reviewTick]);
+ useEffect(()=>{
+  if (about?.demo !== false || loadingListing || autoAdjustedRange.current) return;
+  if (listing.sessions.length === 0) return;
+  autoAdjustedRange.current = true;
+  if (reviewRange !== 1) return;
+  const active = listing.sessions.filter(s => !s.archived);
+  if (active.length === 0) return;
+  const todayStart = dayStart(0).getTime();
+  if (active.some(s => Date.parse(s.updated) >= todayStart)) return;
+  const weekStart = dayStart(-6).getTime();
+  if (active.some(s => Date.parse(s.updated) >= weekStart)) {
+   setReviewRange(7);
+   setAutoRangeNotice(7);
+   return;
+  }
+  const monthStart = dayStart(-29).getTime();
+  if (active.some(s => Date.parse(s.updated) >= monthStart)) {
+   setReviewRange(30);
+   setAutoRangeNotice(30);
+  }
+ },[about?.demo,loadingListing,listing.sessions,reviewRange]);
+
+ useEffect(()=>{
+  const controller = new AbortController();
+  api<UsageBudget>('usage/budget', undefined, controller.signal).then(value=>{
+   if (!controller.signal.aborted) setBudget(value);
+  }).catch(()=>{});
+  return ()=>controller.abort();
+ },[page,reviewTick,budgetTick,connections]);
+
  useEffect(() => {
   loadConnections().catch(fail).finally(()=>setLoadingConnections(false));
   api<About>('about').then(value=>{setAbout(value);if (!value.demo) void checkUpdate();}).catch(err=>{setAbout(null);fail(err);});
@@ -440,7 +476,8 @@ function App() {
   <div className="workbench">
    <header className="topbar">
     <div className="crumb"><current.icon size={17} strokeWidth={1.75}/><span>{current.label}</span>{page==='settings' && <><span aria-hidden="true">/</span><strong aria-current="page">{settingsSection==='providers' ? '供应商' : '系统设置'}</strong></>}</div>
-    <form className="global-search" onSubmit={search}><Search size={16}/><input ref={searchBox} value={query} onChange={e=>setQuery(e.target.value)} aria-label="搜索会话原文或路径" placeholder="搜索会话原文或路径"/><kbd>Ctrl K</kbd></form>
+    <form className="global-search" onSubmit={search}><Search size={15}/><input ref={searchBox} value={query} onChange={e=>setQuery(e.target.value)} aria-label="搜索会话原文或路径" placeholder="搜索会话或路径"/><kbd>Ctrl K</kbd></form>
+    <BudgetHealthRing budget={budget} onOpenUsage={()=>navigate('usage')} onOpenSettings={()=>openSettings('providers')}/>
     {readerAvailable && <button ref={readerToggle} className="icon-button restore-reader" aria-controls="session-reader" aria-expanded={showReader} aria-label={showReader ? '收起阅读器' : '展开阅读器'} title={showReader ? '收起阅读器' : '展开阅读器'} onClick={()=>setReaderCollapsed(!readerCollapsed)}>{showReader ? <PanelRightClose size={18}/> : <PanelRightOpen size={18}/>}</button>}
     {about && update?.available && <UpdateButton update={update} activity={updateActivity} repository={about.repository} onInstall={()=>void installUpdate()}/>}
     {windowPinned !== undefined && <button type="button" className="icon-button window-pin" aria-label="窗口置顶" aria-pressed={windowPinned}
@@ -453,11 +490,28 @@ function App() {
     {notice && <div className="feedback" role="status"><Check size={16}/>{notice}<button className="icon-button" aria-label="收起提示" onClick={()=>setNotice('')}><X size={16}/></button></div>}
     {scanActive && page !== 'review' && page !== 'sessions' && scanNotice}
     {page==='review' && <>
-     <div className="intro"><div><div className="date-line"><CalendarDays size={15}/>{formatDay(new Date())}</div><h1>工作回顾</h1><p>按项目查看各次会话处理了哪些问题、采取了什么做法，以及结果如何。</p></div>{refreshAction}</div>
-     <div className="review-controls"><ReviewDates range={reviewRange} onChange={setReviewRange}/><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/></div>
+     <div className="intro">
+      <div><div className="date-line"><CalendarDays size={15}/>{formatDay(new Date())}</div><h1>工作回顾</h1><p>按项目查看各次会话处理了哪些问题、采取了什么做法，以及结果如何。</p></div>
+      <div className="intro-actions">
+       {refreshAction}
+       {about?.demo !== true && review && !review.connectionId && (
+        <button type="button" className="button secondary ai-guide-cta" onClick={()=>setGuideDrawerOpen(true)}>
+         <span className="ai-guide-dot" aria-hidden="true"/>
+         <span>了解 AI 自动回顾</span>
+         <ArrowUpRight size={14} className="ai-guide-arrow" aria-hidden="true"/>
+        </button>
+       )}
+      </div>
+     </div>
+     <div className="review-controls"><ReviewDates range={reviewRange} onChange={next=>{setAutoRangeNotice(null);setReviewRange(next);}}/><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/></div>
      {scanNotice}
      {review ? <WorkReview review={review} selected={reviewProjects} onSelect={setReviewProjects}
       collapsed={collapsedReviewProjects} onCollapse={setCollapsedReviewProjects}
+      totalLocalSessions={listing.sessions.length} coverage={listing.coverage}
+      autoRangeNotice={autoRangeNotice} onDismissAutoRange={()=>setAutoRangeNotice(null)}
+      onChangeRange={next=>{setAutoRangeNotice(null);setReviewRange(next);}}
+      onRefresh={()=>void refresh()} scanning={scanning}
+      guideOpen={guideDrawerOpen} onCloseGuide={()=>setGuideDrawerOpen(false)}
       demo={about?.demo===true} onSettings={()=>openSettings('providers')} onLogs={()=>navigate('logs',true)}
       onBrowse={()=>navigate('sessions')} onSearch={startSearch}
       onRetry={retryReviewSession} onSaveNote={saveReviewNote} open={open}/> : !error && !scanActive && <EagleLoading label="正在读取工作回顾"/>}
@@ -479,10 +533,10 @@ function App() {
     {page==='notes' && <><Heading title="知识库" description="把会话里值得复用的经验和练习保存下来。"/>{!notes ? <EagleLoading label="正在读取知识库"/> : notes.map(n=><article className="search-hit" key={n.id}><h3>{n.topic.title}</h3><p>{n.topic.lesson || n.topic.outcome || n.topic.problem}</p>{n.topic.exercise && <p className="muted">练习 · {n.topic.exercise}</p>}{n.topic.evidenceStale && <p className="feedback error">原文依据已变更或需要核对。</p>}<button className="button secondary" onClick={()=>{const id=n.topic.evidenceStale ? undefined : n.topic.evidence[0];open(n.sessionId,id,'raw',id ? n.topic.evidenceVersions?.[id] : undefined);}}>查看原文 <ArrowUpRight size={15}/></button></article>)}{notes?.length===0 && !error && <Empty icon={<BookOpen size={25}/>} title="还没有知识条目"><p>打开一条会话，在主题里点击「存入知识库」。</p><button className="button secondary" onClick={()=>navigate('sessions')}>查看会话 <ArrowRight size={15}/></button></Empty>}</>}
     {page==='reports' && <Reports listing={listing} agentCounts={activeAgents} selectedAgents={selectedAgents} onAgentsChange={setAgents} profiles={connections.profiles} onOpen={open} fail={fail}/>}
     {page==='logs' && <><Heading title="平台日志" description="按级别、模块与时间范围排查会话扫描、自动回顾和模型连接记录。"/><PlatformLogs key={String(reviewLogs)} api={api} sessions={sessionMap} reviewOnly={reviewLogs} open={id=>open(id,undefined,'raw')}/></>}
-    {page==='usage' && <><Heading title="用量" description="统计此工作区中工作回顾、会话提炼、报告生成和连接测试消耗的 Token 与费用。"/><UsageDashboard api={api} onSettings={()=>openSettings('providers')}/></>}
-    {page==='settings' && <>{settingsSection==='system' && <Heading title="系统设置"/>}{loadingConnections || about===undefined ? <EagleLoading label="正在读取本机设置"/> : <SettingsWorkspace section={settingsSection} connections={connections} api={api} onChange={loadConnections} demo={about?.demo===true}
+    {page==='usage' && <><Heading title="用量" description="统计此工作区中工作回顾、会话提炼、报告生成和连接测试消耗的 Token 与费用。"/><UsageDashboard api={api} onSettings={()=>openSettings('providers')} onBudgetChange={()=>setBudgetTick(tick=>tick+1)}/></>}
+    {page==='settings' && <>{settingsSection==='system' && <Heading title="系统设置"/>}{loadingConnections || about===undefined ? <EagleLoading label="正在读取本机设置"/> : <SettingsWorkspace section={settingsSection} connections={connections} api={api} onChange={async()=>{await loadConnections();setBudgetTick(tick=>tick+1);}} onBudgetChange={()=>setBudgetTick(tick=>tick+1)} demo={about?.demo===true}
      downloadBackup={async()=> (await request('backup')).blob()}
-     onRestore={()=>{setReviewTick(tick=>tick+1);void loadListing().catch(fail);}}/>}</>}
+     onRestore={()=>{setReviewTick(tick=>tick+1);setBudgetTick(tick=>tick+1);void loadListing().catch(fail);}}/>}</>}
     {page==='about' && <>
      <Heading title="关于"/>
      {about === undefined && <EagleLoading label="正在读取版本信息"/>}
@@ -684,29 +738,130 @@ function ReviewSessionBlock({entry,collapsed,onToggle,focusedMode,statusFilter,s
  </article>;
 }
 
-function LocalSearchOnboarding({onSearch,onBrowse,onSettings}:{
- onSearch:(query:string)=>void;onBrowse:()=>void;onSettings:()=>void;
+type DiscoveredHint = { id: string; source: string; profile: { name: string; model?: string; preset?: string } };
+
+function LocalModeGuide({open,onClose,totalLocalSessions,visibleCount,onBrowse,onSettings}:{
+ open:boolean;onClose:()=>void;
+ totalLocalSessions:number;visibleCount:number;
+ onBrowse:()=>void;onSettings:()=>void;
 }) {
- const [term, setTerm] = useState('');
- return <section className="review-onboarding" aria-labelledby="local-search-title">
-  <div>
-   <h2 id="local-search-title">搜索本机会话</h2>
-   <p>输入关键词查找原文。搜索无需配置模型。</p>
-  </div>
-  <form className="onboarding-search" onSubmit={event=>{event.preventDefault();onSearch(term);}}>
-   <label className="onboarding-search-input"><Search size={16}/><input type="search" aria-label="搜索本机会话" placeholder="输入关键词、错误码或文件路径" value={term} onChange={event=>setTerm(event.target.value)}/></label>
-   <button type="submit" className="button primary" disabled={!term.trim()}>搜索</button>
-  </form>
-  <div className="settings-actions">
-   <button type="button" className="button secondary" onClick={onBrowse}>浏览会话</button>
-   <button type="button" className="button text-button" onClick={onSettings}>设置自动回顾 <ArrowRight size={15}/></button>
-  </div>
- </section>;
+ const [discovered, setDiscovered] = useState<DiscoveredHint[]>([]);
+
+ useEffect(() => {
+  if (!open) return;
+  const controller = new AbortController();
+  api<DiscoveredHint[]>('connections/discovery', undefined, controller.signal)
+   .then(items => { if (!controller.signal.aborted && Array.isArray(items)) setDiscovered(items); })
+   .catch(() => {});
+  return () => controller.abort();
+ }, [open]);
+
+ useEffect(() => {
+  if (!open) return;
+  function onKeyDown(event: KeyboardEvent) {
+   if (event.key === 'Escape') onClose();
+  }
+  document.addEventListener('keydown', onKeyDown);
+  return () => document.removeEventListener('keydown', onKeyDown);
+ }, [open, onClose]);
+
+ if (!open) return null;
+
+ const discoveredNames = [...new Set(discovered.map(item => item.profile?.name || item.source).filter(Boolean))];
+
+ return <div className="guide-drawer-backdrop" role="presentation" onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+  <aside className="guide-drawer" role="dialog" aria-modal="true" aria-labelledby="guide-drawer-title">
+   <header className="guide-drawer-head">
+    <div>
+     <span className="review-mode-pill">开箱即用 · 零费用起步</span>
+     <h2 id="guide-drawer-title">认识 Knooo 工作回顾</h2>
+     <p>不配置模型即可按项目回看所有 Agent 对话；按需开启 AI 提炼，费用可设上限。</p>
+    </div>
+    <button type="button" className="icon-button" aria-label="关闭引导抽屉" onClick={onClose}><X size={17}/></button>
+   </header>
+
+   <div className="guide-drawer-body">
+    <div className="guide-dock-visual" aria-hidden="true">
+     <svg viewBox="0 0 216 62" fill="none" className="guide-dock-svg">
+      <defs>
+       <linearGradient id="knooo-guide-flow" x1="0%" y1="0%" x2="100%" y2="0%">
+        <stop offset="0%" stopColor="#93c5fd"/>
+        <stop offset="100%" stopColor="#215c9e"/>
+       </linearGradient>
+      </defs>
+      <rect x="4" y="8" width="76" height="46" rx="7" fill="#ffffff" stroke="#d5e2f0"/>
+      <circle cx="15" cy="20" r="3" fill="#94a3b8"/>
+      <rect x="22" y="18" width="44" height="4" rx="2" fill="#cbd5e1"/>
+      <rect x="12" y="29" width="56" height="4" rx="2" fill="#e2e8f0"/>
+      <rect x="12" y="39" width="38" height="4" rx="2" fill="#e2e8f0"/>
+      <path className="guide-flow-line" d="M 85 31 L 112 31" stroke="url(#knooo-guide-flow)" strokeWidth="2" strokeLinecap="round" strokeDasharray="3 4"/>
+      <path d="M 108 26.5 L 114 31 L 108 35.5" stroke="#215c9e" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>
+      <rect x="120" y="6" width="92" height="50" rx="8" fill="#ffffff" stroke="#bdd5f2"/>
+      <rect x="128" y="13" width="32" height="10" rx="5" fill="#ecfdf3"/>
+      <text x="144" y="20.5" textAnchor="middle" fill="#15803d" fontSize="6.5" fontWeight="700">已验证</text>
+      <rect x="165" y="16" width="38" height="4" rx="2" fill="#334155"/>
+      <rect x="128" y="30" width="16" height="4" rx="2" fill="#93c5fd"/>
+      <rect x="148" y="30" width="54" height="4" rx="2" fill="#cbd5e1"/>
+      <rect x="128" y="40" width="16" height="4" rx="2" fill="#86efac"/>
+      <rect x="148" y="40" width="46" height="4" rx="2" fill="#cbd5e1"/>
+     </svg>
+    </div>
+
+    <section className="guide-mode-compare" aria-label="模式说明">
+     <div className="guide-mode-card is-active">
+      <div className="guide-mode-card-head">
+       <strong>本地模式（当前）</strong>
+       <span>零费用</span>
+      </div>
+      <p>自动扫描并按项目聚合本机 Agent 会话{totalLocalSessions > 0 ? `（已发现 ${totalLocalSessions} 条${visibleCount > 0 ? `，当前范围 ${visibleCount} 条` : ''}）` : ''}，支持原文阅读与毫秒级全文搜索。</p>
+     </div>
+     <div className="guide-mode-card">
+      <div className="guide-mode-card-head">
+       <strong>AI 自动回顾（可选）</strong>
+       <span>可设额度上限</span>
+      </div>
+      <p>自动把零散对话沉淀为「问题 / 做法 / 结果」卡片，支持一键存知识库与生成日报、周报；触达每日或每月上限时自动暂停。</p>
+     </div>
+    </section>
+
+    <section className="guide-preview-section" aria-label="AI 自动提炼效果示例">
+     <div className="onboarding-preview-card">
+      <div className="onboarding-preview-head">
+       <span className="onboarding-preview-tag">示例效果 · 开启 AI 回顾后自动生成</span>
+       <span className="topic-status" data-status="verified">已验证</span>
+      </div>
+      <strong className="onboarding-preview-title">并发回调按订单去重</strong>
+      <dl className="onboarding-preview-facts">
+       <div><dt>问题</dt><dd>支付回调重试时触发重复扣款，并发入口未共用幂等键</dd></div>
+       <div><dt>做法</dt><dd>扣款与状态迁移改用订单幂等键并在同一事务内提交</dd></div>
+       <div><dt>结果</dt><dd>并发回调回归测试通过，支持一键回跳原文依据或存入知识库</dd></div>
+      </dl>
+     </div>
+    </section>
+
+    {discoveredNames.length > 0 && <section className="onboarding-discovery-banner" role="status">
+     <span>检测到本机已有可用连接：<strong>{discoveredNames.slice(0, 3).join('、')}{discoveredNames.length > 3 ? ` 等 ${discoveredNames.length} 项` : ''}</strong>，无需手动填 Key 即可直接导入。</span>
+     <button type="button" className="button secondary" onClick={() => { onClose(); onSettings(); }}>前往导入 <ArrowRight size={14}/></button>
+    </section>}
+   </div>
+
+   <footer className="guide-drawer-foot">
+    <button type="button" className="button primary" onClick={() => { onClose(); onSettings(); }}>配置模型与费用额度 <ArrowRight size={15}/></button>
+    <button type="button" className="button secondary" onClick={() => { onClose(); onBrowse(); }}>浏览全部会话</button>
+    <button type="button" className="button text-button" onClick={onClose}>继续使用本地模式</button>
+   </footer>
+  </aside>
+ </div>;
 }
 
-function WorkReview({review,selected,onSelect,collapsed,onCollapse,demo,onSettings,onLogs,onBrowse,onSearch,onRetry,onSaveNote,open}: {
+function WorkReview({review,selected,onSelect,collapsed,onCollapse,totalLocalSessions,coverage,autoRangeNotice,onDismissAutoRange,onChangeRange,onRefresh,scanning,guideOpen,onCloseGuide,demo,onSettings,onLogs,onBrowse,onSearch,onRetry,onSaveNote,open}: {
  review:Review; selected:Map<string,Session>; onSelect:(next:Map<string,Session>)=>void;
  collapsed:Set<string>; onCollapse:(next:Set<string>)=>void;
+ totalLocalSessions:number; coverage?:Coverage;
+ autoRangeNotice:number|null; onDismissAutoRange:()=>void;
+ onChangeRange:(next:ReviewRange)=>void;
+ onRefresh:()=>void; scanning:boolean;
+ guideOpen:boolean; onCloseGuide:()=>void;
  demo:boolean; onSettings:()=>void; onLogs:()=>void; onBrowse:()=>void; onSearch:(query:string)=>void;
  onRetry:RetryReview;
  onSaveNote:(sessionId:string,topic:Topic)=>Promise<void>;
@@ -783,8 +938,26 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,demo,onSettin
   });
  }
 
+ const localOnly = !demo && !review.connectionId;
+ const localGroups = new Map<string,ReviewEntry[]>();
+ if (localOnly) {
+  for (const entry of visible) {
+   const pKey = projectKey(entry.session);
+   const list = localGroups.get(pKey);
+   if (list) list.push(entry);
+   else localGroups.set(pKey, [entry]);
+  }
+ }
+
  return <>
-  {!demo && !review.connectionId && <LocalSearchOnboarding onSearch={onSearch} onBrowse={onBrowse} onSettings={onSettings}/>}
+  {localOnly && <LocalModeGuide open={guideOpen} onClose={onCloseGuide} totalLocalSessions={totalLocalSessions} visibleCount={visible.length} onBrowse={onBrowse} onSettings={onSettings}/>}
+  {autoRangeNotice && <div className="auto-range-banner" role="status">
+   <span>今天暂无新会话，已自动为你展示近 {autoRangeNotice} 天的本机工作记录。</span>
+   <div className="auto-range-actions">
+    <button type="button" className="button text-button" onClick={()=>onChangeRange(1)}>切回今天</button>
+    <button type="button" className="icon-button" aria-label="关闭提示" onClick={onDismissAutoRange}><X size={14}/></button>
+   </div>
+  </div>}
   {review.error && <div className="feedback error" role="alert"><span>{review.error}</span><div className="filters">
    <button className="button secondary" onClick={onLogs}>查看回顾日志</button>
    {review.settingsError && <button className="button secondary" onClick={onSettings}>检查模型设置</button>}
@@ -825,10 +998,10 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,demo,onSettin
        }}/><span><strong>{session.project}</strong><small>{projectOrigin(session)}</small></span></label>)}
      </div>}
     </ReviewDropdown>
-    <div className="segments" role="group" aria-label="回顾展示模式">
+    {!localOnly && <div className="segments" role="group" aria-label="回顾展示模式">
      <button type="button" aria-pressed={viewMode==='focused'} onClick={()=>setViewMode('focused')}>聚焦重点</button>
      <button type="button" aria-pressed={viewMode==='all'} onClick={()=>setViewMode('all')}>全部条目</button>
-    </div>
+    </div>}
     {totalTopics > 0 && <div className="review-inline-search">
      <Search size={14} aria-hidden="true"/>
      <input value={searchQuery} onChange={e=>setSearchQuery(e.target.value)} placeholder="筛选当前回顾…" aria-label="筛选当前工作回顾"/>
@@ -840,8 +1013,8 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,demo,onSettin
     {hasActiveFilter && <button type="button" className="button text-button" onClick={()=>{setStatusFilter('all');setSearchQuery('');}}>重置筛选</button>}
    </div>
    {visible.length>0 && <div className="review-progress">
-    <span role="status">已提炼 {ready} / {visible.length} 条会话{pending>0 ? ` · ${pending} 条处理中或排队` : ''}{cooling>0 ? ` · ${cooling} 条等待自动提炼` : ''}</span>
-    {Number.isFinite(nextReviewAt) && <span>下一条会话 · {reviewCountdown(nextReviewAt,now)}</span>}
+    <span role="status">{localOnly ? `本地模式 · 当前范围 ${visible.length} 条会话（点击可直接查看原文）` : <>已提炼 {ready} / {visible.length} 条会话{pending>0 ? ` · ${pending} 条处理中或排队` : ''}{cooling>0 ? ` · ${cooling} 条等待自动提炼` : ''}</>}</span>
+    {!localOnly && Number.isFinite(nextReviewAt) && <span>下一条会话 · {reviewCountdown(nextReviewAt,now)}</span>}
    </div>}
   </div>
 
@@ -863,7 +1036,52 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,demo,onSettin
      <ReviewRunButton entry={entry} onRetry={onRetry}/>
     </li>})}</ul>}
   </div>}
-  {visible.length===0 && <Empty icon={<Folder size={25}/>} title="这个范围没有会话"><p>可以切换时间范围或调整项目和 Agent 筛选。</p></Empty>}
+  {visible.length===0 && (totalLocalSessions > 0
+   ? <Empty icon={<Folder size={25}/>} title="当前时间范围没有会话">
+     <p>本机共发现 {totalLocalSessions} 条 Agent 会话，可切换更长时间范围查看近期工作记录。</p>
+     <div className="empty-actions">
+      <button type="button" className="button primary" onClick={()=>onChangeRange(7)}>查看近 7 天</button>
+      <button type="button" className="button secondary" onClick={()=>onChangeRange(30)}>查看近 30 天</button>
+      <button type="button" className="button text-button" onClick={onBrowse}>浏览全部会话 <ArrowRight size={14}/></button>
+     </div>
+    </Empty>
+   : <Empty icon={<Folder size={25}/>} title="暂未发现本机 Agent 会话">
+     <p>Knooo 已自动检查本机常见 Agent 会话目录，开始一次对话后点击「刷新会话」即可按项目汇总展示。</p>
+     {coverage && coverage.roots.length > 0 && <ul className="cold-scan-grid" aria-label="已检测的本机会话来源">
+      {[...new Map(coverage.roots.map(root => [agentName(root), root])).entries()].map(([name, root]) => (
+       <li key={name} className={`cold-scan-item is-${root.state}`}>
+        <strong>{name}</strong>
+        <span>{root.state === 'scanned' ? '已扫描 · 暂无会话' : (scanLabels[root.state] ?? root.state)}</span>
+       </li>
+      ))}
+     </ul>}
+     <div className="empty-actions">
+      <button type="button" className="button primary" disabled={scanning} onClick={onRefresh}><RefreshCw size={14}/> 刷新会话</button>
+      <button type="button" className="button secondary" onClick={onBrowse}>查看会话与扫描来源</button>
+     </div>
+    </Empty>)}
+  {localOnly && localGroups.size > 0 && <div className="projects">{[...localGroups.entries()].map(([key,entries])=>{
+   const project = entries[0].session;
+   const expanded = !collapsed.has(key);
+   return <section className="project-card" key={key}>
+    <h3><button className="project-head review-project-toggle" aria-expanded={expanded} onClick={()=>{
+     const next = new Set(collapsed);
+     if (expanded) next.add(key);
+     else next.delete(key);
+     onCollapse(next);
+    }}><ProjectIcon/><span className="review-project-name"><strong>{project.project}</strong><small title={project.projectPath}>{projectOrigin(project)}</small></span><span className="project-count-pill"><span>{entries.length} 条会话</span><ChevronDown size={12} strokeWidth={1.9} className="project-chevron" aria-hidden="true"/></span></button></h3>
+    {expanded && <ul className="review-local-list">{entries.map(({session})=><li className="review-local-row" key={session.id}>
+     <button type="button" className="review-local-link" onClick={()=>open(session.id,undefined,'raw')}>
+      <AgentBadge source={session}/>
+      <span className="review-local-copy">
+       <strong title={session.title}>{session.title}</strong>
+       <small>{historyTime(session.updated)} · {session.count} 条消息</small>
+      </span>
+      <span className="review-local-open">查看原文 <ArrowUpRight size={14}/></span>
+     </button>
+    </li>)}</ul>}
+   </section>;
+  })}</div>}
   {groups.size===0 && totalTopics>0 && hasActiveFilter && <Empty icon={<Search size={25}/>} title="当前筛选条件下没有匹配条目"><p>试试切换状态筛选或清空关键词。</p><button type="button" className="button secondary" onClick={()=>{setStatusFilter('all');setSearchQuery('');}}>查看全部条目</button></Empty>}
   {groups.size===0 && totalTopics===0 && ready>0 && unreviewed.length===0 && <Empty icon={<ListChecks size={25}/>} title="没有可回顾的工作问题"><p>这个范围内已处理的会话没有可单独回顾的工作问题。</p></Empty>}
   <div className="projects">{[...groups.entries()].map(([key,entries])=>{

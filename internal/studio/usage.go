@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"math"
 	"net/http"
@@ -40,10 +41,27 @@ const (
 type usageSettings struct {
 	DisplayCurrency string  `json:"displayCurrency"`
 	USDToCNY        float64 `json:"usdToCny"`
+	BudgetAmount    float64 `json:"budgetAmount,omitempty"`
+	BudgetCurrency  string  `json:"budgetCurrency,omitempty"`
+	BudgetPeriod    string  `json:"budgetPeriod,omitempty"`
 }
 
 func defaultUsageSettings() usageSettings {
-	return usageSettings{DisplayCurrency: "auto", USDToCNY: defaultUSDToCNY}
+	return usageSettings{
+		DisplayCurrency: "auto",
+		USDToCNY:        defaultUSDToCNY,
+		BudgetCurrency:  "CNY",
+		BudgetPeriod:    "monthly",
+	}
+}
+
+func (s *usageSettings) normalize() {
+	if s.BudgetCurrency == "" {
+		s.BudgetCurrency = "CNY"
+	}
+	if s.BudgetPeriod == "" {
+		s.BudgetPeriod = "monthly"
+	}
 }
 
 func (s usageSettings) valid() bool {
@@ -55,32 +73,82 @@ func (s usageSettings) valid() bool {
 	if math.IsNaN(s.USDToCNY) || math.IsInf(s.USDToCNY, 0) || s.USDToCNY < minUSDToCNY || s.USDToCNY > maxUSDToCNY {
 		return false
 	}
+	if math.IsNaN(s.BudgetAmount) || math.IsInf(s.BudgetAmount, 0) || s.BudgetAmount < 0 || s.BudgetAmount > 1_000_000 {
+		return false
+	}
+	switch s.BudgetCurrency {
+	case "", "CNY", "USD":
+	default:
+		return false
+	}
+	switch s.BudgetPeriod {
+	case "", "daily", "monthly":
+	default:
+		return false
+	}
 	return true
 }
 
-func (a *app) readUsageSettings(ctx context.Context, tx *sql.Tx) usageSettings {
+func parseUsageSettings(raw string) usageSettings {
 	s := defaultUsageSettings()
-	var raw string
-	err := tx.QueryRowContext(ctx, `SELECT content FROM settings WHERE name = ?`, usageSettingsKey).Scan(&raw)
-	if err != nil {
-		return s
-	}
 	var parsed usageSettings
 	if json.Unmarshal([]byte(raw), &parsed) == nil && parsed.valid() {
+		parsed.normalize()
 		return parsed
 	}
 	return s
 }
 
+func (a *app) readUsageSettings(ctx context.Context, tx *sql.Tx) usageSettings {
+	var raw string
+	err := tx.QueryRowContext(ctx, `SELECT content FROM settings WHERE name = ?`, usageSettingsKey).Scan(&raw)
+	if err != nil {
+		return defaultUsageSettings()
+	}
+	return parseUsageSettings(raw)
+}
+
+func (a *app) readUsageSettingsDB(ctx context.Context) usageSettings {
+	var raw string
+	err := a.db.QueryRowContext(ctx, `SELECT content FROM settings WHERE name = ?`, usageSettingsKey).Scan(&raw)
+	if err != nil {
+		return defaultUsageSettings()
+	}
+	return parseUsageSettings(raw)
+}
+
 func (a *app) setUsageSettings(w http.ResponseWriter, r *http.Request) {
-	var body usageSettings
-	if !decode(w, r, &body) {
+	var patch struct {
+		DisplayCurrency *string  `json:"displayCurrency"`
+		USDToCNY        *float64 `json:"usdToCny"`
+		BudgetAmount    *float64 `json:"budgetAmount"`
+		BudgetCurrency  *string  `json:"budgetCurrency"`
+		BudgetPeriod    *string  `json:"budgetPeriod"`
+	}
+	if !decode(w, r, &patch) {
 		return
+	}
+	body := a.readUsageSettingsDB(r.Context())
+	if patch.DisplayCurrency != nil {
+		body.DisplayCurrency = *patch.DisplayCurrency
+	}
+	if patch.USDToCNY != nil {
+		body.USDToCNY = *patch.USDToCNY
+	}
+	if patch.BudgetAmount != nil {
+		body.BudgetAmount = *patch.BudgetAmount
+	}
+	if patch.BudgetCurrency != nil {
+		body.BudgetCurrency = *patch.BudgetCurrency
+	}
+	if patch.BudgetPeriod != nil {
+		body.BudgetPeriod = *patch.BudgetPeriod
 	}
 	if !body.valid() {
-		http.Error(w, "请选择有效的展示币种并填写 0.01 至 1000 之间的 USD/CNY 汇率。", http.StatusBadRequest)
+		http.Error(w, "请填写有效的展示币种、汇率（0.01 至 1000）以及费用额度配置。", http.StatusBadRequest)
 		return
 	}
+	body.normalize()
 	raw, err := json.Marshal(body)
 	if err != nil {
 		http.Error(w, "无法保存用量展示设置", http.StatusInternalServerError)
@@ -90,6 +158,9 @@ func (a *app) setUsageSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "无法保存用量展示设置", http.StatusInternalServerError)
 		return
+	}
+	if !a.demo {
+		a.wakeReview(false)
 	}
 	jsonReply(w, body)
 }
@@ -230,6 +301,172 @@ func (a *app) usageDashboard(w http.ResponseWriter, r *http.Request) {
 		"connections": connections,
 		"settings":    settings,
 	})
+}
+
+type usageBudget struct {
+	Configured     bool    `json:"configured"`
+	ConnectionID   string  `json:"connectionId,omitempty"`
+	ConnectionName string  `json:"connectionName,omitempty"`
+	Model          string  `json:"model,omitempty"`
+	Free           bool    `json:"free"`
+	BudgetAmount   float64 `json:"budgetAmount"`
+	BudgetCurrency string  `json:"budgetCurrency"`
+	BudgetPeriod   string  `json:"budgetPeriod"`
+	SpentAmount    float64 `json:"spentAmount"`
+	SpentCurrency  string  `json:"spentCurrency"`
+	Percent        float64 `json:"percent"`
+	Health         string  `json:"health"`
+	Exceeded       bool    `json:"exceeded"`
+	Requests       int64   `json:"requests"`
+	USDToCNY       float64 `json:"usdToCny"`
+}
+
+func convertCurrency(amount float64, fromCurrency, toCurrency string, usdToCny float64) float64 {
+	if fromCurrency == toCurrency || amount == 0 {
+		return amount
+	}
+	if fromCurrency == "USD" && toCurrency == "CNY" {
+		return amount * usdToCny
+	}
+	if fromCurrency == "CNY" && toCurrency == "USD" && usdToCny > 0 {
+		return amount / usdToCny
+	}
+	return amount
+}
+
+func isLocalFreeConnection(profile modelConnection) bool {
+	if profile.Preset != "gateway" {
+		return false
+	}
+	if profile.Icon == "ollama" || profile.Icon == "lmstudio" {
+		return true
+	}
+	base := strings.ToLower(profile.BaseURL)
+	return strings.Contains(base, ":11434") || strings.Contains(base, ":1234")
+}
+
+func budgetExceededMessage(b usageBudget) string {
+	period := "本月"
+	if b.BudgetPeriod == "daily" {
+		period = "今日"
+	}
+	sym := "¥"
+	if b.BudgetCurrency == "USD" {
+		sym = "$"
+	}
+	return fmt.Sprintf("已达到%s费用额度上限（%s%.2f / %s%.2f），已自动暂停后台回顾。可在用量或供应商设置中调整额度。", period, sym, b.SpentAmount, sym, b.BudgetAmount)
+}
+
+func (a *app) usageBudgetStatus(ctx context.Context, now time.Time) (usageBudget, error) {
+	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return usageBudget{}, err
+	}
+	defer tx.Rollback()
+
+	settings := a.readUsageSettings(ctx, tx)
+	targetCurrency := settings.BudgetCurrency
+	if settings.BudgetAmount <= 0 && settings.DisplayCurrency == "USD" {
+		targetCurrency = "USD"
+	}
+	if targetCurrency == "" {
+		targetCurrency = "CNY"
+	}
+
+	loc := now.Location()
+	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	var from, until int64
+	if settings.BudgetPeriod == "daily" {
+		from, until = midnight.Unix(), midnight.AddDate(0, 0, 1).Unix()
+	} else {
+		firstOfMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
+		from, until = firstOfMonth.Unix(), firstOfMonth.AddDate(0, 1, 0).Unix()
+	}
+
+	rows, err := usageRows(ctx, tx, from, until, "")
+	if err != nil || tx.Commit() != nil {
+		return usageBudget{}, err
+	}
+
+	var spent float64
+	var requests int64
+	for _, row := range rows {
+		requests += row.Requests
+		if row.ReportedCount > 0 {
+			spent += convertCurrency(row.ReportedUSD, "USD", targetCurrency, settings.USDToCNY)
+		}
+		if row.EstimatedCount > 0 {
+			cur := "USD"
+			if row.Price != nil && row.Price.Currency != "" {
+				cur = row.Price.Currency
+			}
+			spent += convertCurrency(row.Estimated, cur, targetCurrency, settings.USDToCNY)
+		}
+		if row.Reference != nil && row.Reference.Count > 0 {
+			spent += convertCurrency(row.Reference.Amount, row.Reference.Currency, targetCurrency, settings.USDToCNY)
+		}
+	}
+
+	result := usageBudget{
+		BudgetAmount:   settings.BudgetAmount,
+		BudgetCurrency: settings.BudgetCurrency,
+		BudgetPeriod:   settings.BudgetPeriod,
+		SpentAmount:    spent,
+		SpentCurrency:  targetCurrency,
+		USDToCNY:       settings.USDToCNY,
+		Requests:       requests,
+	}
+
+	if a.demo {
+		result.Configured = true
+		result.ConnectionID = "demo-router"
+		result.ConnectionName = "OpenRouter · 演示"
+		result.Model = "示例模型 A"
+	} else {
+		if id, _, err := a.reviewSettings(ctx); err == nil && id != "" {
+			if profile, err := a.readSavedModelConnection(id); err == nil && !profile.Disabled && profile.Model != "" {
+				if cfg, cfgErr := a.connectionConfig(id); cfgErr == nil && cfg.Model != "" {
+					result.Configured = true
+					result.ConnectionID = profile.ID
+					result.ConnectionName = profile.Name
+					result.Model = cfg.Model
+					result.Free = isLocalFreeConnection(profile)
+				}
+			}
+		}
+	}
+
+	switch {
+	case !result.Configured:
+		result.Health = "idle"
+	case result.BudgetAmount > 0:
+		result.Percent = (result.SpentAmount / result.BudgetAmount) * 100
+		if result.SpentAmount >= result.BudgetAmount {
+			result.Exceeded = true
+		}
+		switch {
+		case result.Percent >= 85:
+			result.Health = "red"
+		case result.Percent >= 60:
+			result.Health = "yellow"
+		default:
+			result.Health = "green"
+		}
+	case result.Free:
+		result.Health = "free"
+	default:
+		result.Health = "unbounded"
+	}
+	return result, nil
+}
+
+func (a *app) usageBudget(w http.ResponseWriter, r *http.Request) {
+	status, err := a.usageBudgetStatus(r.Context(), time.Now())
+	if err != nil {
+		http.Error(w, "无法读取费用额度状态", http.StatusInternalServerError)
+		return
+	}
+	jsonReply(w, status)
 }
 
 func usageConnections(ctx context.Context, tx *sql.Tx, from, until int64) ([]usageConnectionOption, error) {
@@ -507,7 +744,8 @@ func (a *app) demoUsage(now time.Time) error {
 (?, 'demo-gateway', '本机网关 · 演示', '示例模型 B', 1, 24800, 3200, 1600, 0, 29600, NULL),
 (?, 'demo-gateway', '本机网关 · 演示', '示例模型 B', 1, 18200, 2500, 7500, 0, 28200, NULL),
 (?, 'demo-custom', '兼容服务 · 演示', '示例模型 C', 1, 12000, 2400, 0, 0, 14400, NULL);
-INSERT INTO model_usage_prices(connection_id, model, currency, input, output, cache_read) VALUES ('demo-gateway', '示例模型 B', 'CNY', 6, 24, 1.5);`,
+INSERT INTO model_usage_prices(connection_id, model, currency, input, output, cache_read) VALUES ('demo-gateway', '示例模型 B', 'CNY', 6, 24, 1.5);
+INSERT INTO settings(name, content) VALUES ('usage:settings', '{"displayCurrency":"auto","usdToCny":7.2,"budgetAmount":10,"budgetCurrency":"CNY","budgetPeriod":"monthly"}') ON CONFLICT(name) DO NOTHING;`,
 		now.Unix(), now.AddDate(0, 0, -2).Unix(), now.Unix(), now.AddDate(0, 0, -4).Unix(), now.Unix())
 	return err
 }
