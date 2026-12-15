@@ -221,3 +221,37 @@ func assertDiscoveryProfiles(t *testing.T, found []sourceConnection, want []mode
 		t.Fatalf("profiles = %+v, want %+v", profiles, want)
 	}
 }
+
+func TestDiscoverSourcesCodexOpenCodeAndEnv(t *testing.T) {
+	home := t.TempDir()
+	writeDiscoveryFixture(t, home, ".codex/auth.json", `{"OPENAI_API_KEY":"sk-codex-fixture-123456"}`)
+	writeDiscoveryFixture(t, home, ".codex/config.toml", "model = \"gpt-5-codex\"\nbase_url = \"https://relay.example/v1\"\n")
+	writeDiscoveryFixture(t, home, ".config/opencode/opencode.json", `{
+  "provider": {
+    "deepseek": {
+      "name": "DeepSeek OC",
+      "options": {"baseURL": "https://api.deepseek.com", "apiKey": "sk-oc-fixture-654321"},
+      "models": {"deepseek-chat": {}}
+    }
+  }
+}`)
+	found := discoverSources(home, "")
+	if len(found) != 2 {
+		t.Fatalf("expected 2 discovered sources (codex + opencode), got %d: %+v", len(found), found)
+	}
+	if found[0].source != "codex" || found[0].profile.Model != "gpt-5-codex" || found[0].profile.BaseURL != "https://relay.example/v1" {
+		t.Fatalf("unexpected codex discovery: %+v", found[0])
+	}
+	if found[1].source != "opencode" || found[1].profile.Name != "DeepSeek OC" || found[1].profile.Icon != "deepseek" {
+		t.Fatalf("unexpected opencode discovery: %+v", found[1])
+	}
+
+	env := map[string]string{
+		"DEEPSEEK_API_KEY": "sk-env-deepseek-12345",
+		"OPENAI_API_KEY":   "dummy-key", // should be rejected
+	}
+	envFound := discoverEnvConnections(func(k string) string { return env[k] })
+	if len(envFound) != 1 || envFound[0].source != "env" || envFound[0].profile.Icon != "deepseek" {
+		t.Fatalf("unexpected env discovery: %+v", envFound)
+	}
+}
