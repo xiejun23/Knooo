@@ -313,6 +313,7 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 			byID[current.session.ID] = current
 		}
 	}
+	preserveUnavailableCachedSessions(s.files, files, byID, &report)
 	limitRecordCache(files, maxCachedRecords)
 	s.files = files
 	if s.cachePath != "" && (s.diskDirty || len(files) != s.diskSize) {
@@ -331,7 +332,9 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 	result := make([]Session, 0, len(byID))
 	for _, entry := range byID {
 		session := entry.session
-		report.Roots[entry.root].Sessions++
+		if entry.root >= 0 && entry.root < len(report.Roots) {
+			report.Roots[entry.root].Sessions++
+		}
 		owner := session.ParentID
 		switch {
 		case session.Agent == "pi" && entry.parentRef != "":
@@ -381,6 +384,56 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 	})
 	slices.Sort(warnings)
 	return result, slices.Compact(warnings), report
+}
+
+func preserveUnavailableCachedSessions(previous, files map[source]*cachedFile, byID map[string]candidate, report *ScanReport) {
+	if len(previous) == 0 || report == nil {
+		return
+	}
+	var unavailable []Environment
+	for _, env := range report.Environments {
+		if env.State == "unavailable" {
+			unavailable = append(unavailable, env)
+		}
+	}
+	if len(unavailable) == 0 {
+		return
+	}
+	matchesUnavailable := func(sess Session) bool {
+		for _, env := range unavailable {
+			if env.Platform != sess.Platform {
+				continue
+			}
+			if env.WSL == "" || strings.EqualFold(env.WSL, sess.WSL) {
+				return true
+			}
+		}
+		return false
+	}
+	for src, file := range previous {
+		if file == nil {
+			continue
+		}
+		if _, exists := files[src]; exists {
+			continue
+		}
+		current := file.parsed
+		if current.session.ID == "" || !matchesUnavailable(current.session) {
+			continue
+		}
+		files[src] = file
+		current.root = -1
+		prev, exists := byID[current.session.ID]
+		if !exists || current.preferredTo(prev) {
+			if file.messageRevision == "" {
+				file.messageRevision = MessageRevision(current.session.Messages)
+			}
+			if report.MessageRevisions != nil {
+				report.MessageRevisions[current.session.ID] = file.messageRevision
+			}
+			byID[current.session.ID] = current
+		}
+	}
 }
 
 type candidate struct {
