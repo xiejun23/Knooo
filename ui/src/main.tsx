@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
-import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChartNoAxesColumnIncreasing, CalendarDays, Check, Cpu, History, Settings, ChevronDown, ChevronRight, CircleHelp, Copy, FileStack, FileText, Folder, FolderGit2, LayoutList, ListChecks, ListTree, MessagesSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Pin, Plus, RefreshCw, ScanText, Search, SlidersHorizontal, SquareTerminal, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChartNoAxesColumnIncreasing, CalendarDays, Check, Cpu, History, Settings, ChevronDown, ChevronRight, CircleHelp, Copy, FileStack, FileText, Folder, FolderGit2, LayoutList, ListChecks, ListTree, MessagesSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Pin, Plus, RefreshCw, ScanText, Search, SlidersHorizontal, SquareTerminal, Trash2, X } from 'lucide-react';
 import { ModelPicker, SettingsWorkspace, type Connections, type Profile } from './models';
 import { PanelGrip } from './panels';
 import { Pagination } from './pagination';
@@ -530,7 +530,11 @@ function App() {
      {!searching && searchResult && <Pagination label="搜索结果分页" page={searchResult.page} pageSize={searchResult.pageSize} total={searchResult.total} onPageChange={next=>{setError('');setSearchPosition({scope:searchScope,page:next});}}/>}
      {!searching && !error && !searchResult?.hits.length && <Empty icon={<Search size={25}/>} title={searched ? '没有匹配的会话' : '搜索会话'}><p>{searched ? '试试缩短关键字，或调整筛选范围。' : '输入一个工作中记得的关键词。'}</p></Empty>}
     </>}
-    {page==='notes' && <><Heading title="知识库" description="把会话里值得复用的经验和练习保存下来。"/>{!notes ? <EagleLoading label="正在读取知识库"/> : notes.map(n=><article className="search-hit" key={n.id}><h3>{n.topic.title}</h3><p>{n.topic.lesson || n.topic.outcome || n.topic.problem}</p>{n.topic.exercise && <p className="muted">练习 · {n.topic.exercise}</p>}{n.topic.evidenceStale && <p className="feedback error">原文依据已变更或需要核对。</p>}<button className="button secondary" onClick={()=>{const id=n.topic.evidenceStale ? undefined : n.topic.evidence[0];open(n.sessionId,id,'raw',id ? n.topic.evidenceVersions?.[id] : undefined);}}>查看原文 <ArrowUpRight size={15}/></button></article>)}{notes?.length===0 && !error && <Empty icon={<BookOpen size={25}/>} title="还没有知识条目"><p>打开一条会话，在主题里点击「存入知识库」。</p><button className="button secondary" onClick={()=>navigate('sessions')}>查看会话 <ArrowRight size={15}/></button></Empty>}</>}
+    {page==='notes' && <NotesWorkspace notes={notes} sessions={sessionMap} demo={about?.demo===true} onBrowse={()=>navigate('sessions')} open={open}
+     onDelete={async id=>{
+      await api('notes/delete',{id});
+      setNotes(current=>current?.filter(item=>item.id!==id));
+     }} fail={fail}/>}
     {page==='reports' && <Reports listing={listing} agentCounts={activeAgents} selectedAgents={selectedAgents} onAgentsChange={setAgents} profiles={connections.profiles} onOpen={open} fail={fail}/>}
     {page==='logs' && <><Heading title="平台日志" description="按级别、模块与时间范围排查会话扫描、自动回顾和模型连接记录。"/><PlatformLogs key={String(reviewLogs)} api={api} sessions={sessionMap} reviewOnly={reviewLogs} open={id=>open(id,undefined,'raw')}/></>}
     {page==='usage' && <><Heading title="用量" description="统计此工作区中工作回顾、会话提炼、报告生成和连接测试消耗的 Token 与费用。"/><UsageDashboard api={api} onSettings={()=>openSettings('providers')} onBudgetChange={()=>setBudgetTick(tick=>tick+1)}/></>}
@@ -949,8 +953,14 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,totalLocalSes
   }
  }
 
+ const unavailableEnvs = (coverage?.environments ?? []).filter(env => env.state === 'unavailable');
+
  return <>
   {localOnly && <LocalModeGuide open={guideOpen} onClose={onCloseGuide} totalLocalSessions={totalLocalSessions} visibleCount={visible.length} onBrowse={onBrowse} onSettings={onSettings}/>}
+  {unavailableEnvs.length > 0 && <div className="auto-range-banner is-warning" role="status">
+   <span>{unavailableEnvs.map(locationLabel).join('、')} 暂未响应，当前保留上次已扫描的会话。</span>
+   <button type="button" className="button text-button" disabled={scanning} onClick={onRefresh}><RefreshCw size={13}/> 重试扫描</button>
+  </div>}
   {autoRangeNotice && <div className="auto-range-banner" role="status">
    <span>今天暂无新会话，已自动为你展示近 {autoRangeNotice} 天的本机工作记录。</span>
    <div className="auto-range-actions">
@@ -1098,6 +1108,166 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,totalLocalSes
    </section>;
   })}</div>
 
+ </>;
+}
+
+function noteToMarkdown(n: Note, session?: Session): string {
+ const lines = [`## ${n.topic.title}`];
+ if (session?.project) lines.push(`- 项目：${session.project}`);
+ if (n.topic.problem) lines.push(`- 问题：${n.topic.problem}`);
+ if (n.topic.approach) lines.push(`- 做法：${n.topic.approach}`);
+ if (n.topic.outcome) lines.push(`- 结果：${n.topic.outcome}`);
+ if (n.topic.lesson) lines.push(`- 经验：${n.topic.lesson}`);
+ if (n.topic.exercise) lines.push(`- 练习：${n.topic.exercise}`);
+ return lines.join('\n');
+}
+
+function NotesWorkspace({notes,sessions,demo,onBrowse,open,onDelete,fail}:{
+ notes?:Note[]; sessions:Map<string,Session>; demo:boolean;
+ onBrowse:()=>void; open:OpenSession;
+ onDelete:(id:number)=>Promise<void>; fail:(err:unknown)=>void;
+}) {
+ const [term, setTerm] = useState('');
+ const [projectFilter, setProjectFilter] = useState('');
+ const [copiedKey, setCopiedKey] = useState('');
+ const [confirmDeleteId, setConfirmDeleteId] = useState<number>();
+ const [deletingId, setDeletingId] = useState<number>();
+
+ const projects = useMemo(() => {
+  const names = new Set<string>();
+  for (const n of notes ?? []) {
+   const name = sessions.get(n.sessionId)?.project;
+   if (name) names.add(name);
+  }
+  return [...names].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+ }, [notes, sessions]);
+
+ const filtered = useMemo(() => {
+  const q = term.trim().toLowerCase();
+  return (notes ?? []).filter(n => {
+   const sess = sessions.get(n.sessionId);
+   if (projectFilter && (sess?.project || '') !== projectFilter) return false;
+   if (!q) return true;
+   return [n.topic.title, n.topic.problem, n.topic.approach, n.topic.outcome, n.topic.lesson, n.topic.exercise, sess?.project]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+    .includes(q);
+  });
+ }, [notes, sessions, term, projectFilter]);
+
+ async function copyText(key: string, text: string) {
+  try {
+   await navigator.clipboard.writeText(text);
+   setCopiedKey(key);
+   window.setTimeout(() => setCopiedKey(cur => cur === key ? '' : cur), 1600);
+  } catch (err) {
+   fail(err);
+  }
+ }
+
+ async function removeNote(id: number) {
+  setDeletingId(id);
+  try {
+   await onDelete(id);
+   setConfirmDeleteId(undefined);
+  } catch (err) {
+   fail(err);
+  } finally {
+   setDeletingId(undefined);
+  }
+ }
+
+ return <>
+  <Heading
+   title="知识库"
+   description="沉淀会话中值得复用的经验与结论。"
+   action={filtered.length > 0 ? (
+    <button type="button" className="button secondary" onClick={() => void copyText('all', filtered.map(n => noteToMarkdown(n, sessions.get(n.sessionId))).join('\n\n'))}>
+     {copiedKey === 'all' ? <Check size={14}/> : <Copy size={14}/>}
+     {copiedKey === 'all' ? '已复制全部' : `复制 Markdown (${filtered.length})`}
+    </button>
+   ) : undefined}
+  />
+  {!notes ? <EagleLoading label="正在读取知识库"/> : notes.length === 0 ? (
+   <Empty icon={<BookOpen size={25}/>} title="还没有知识条目">
+    <p>打开一条会话，在主题里点击「存入知识库」。</p>
+    <button className="button secondary" onClick={onBrowse}>查看会话 <ArrowRight size={15}/></button>
+   </Empty>
+  ) : <>
+   <div className="notes-toolbar">
+    <label className="provider-search notes-search">
+     <Search size={15} aria-hidden="true"/>
+     <input type="search" value={term} onChange={e => setTerm(e.target.value)} placeholder="筛选标题、经验或项目…" aria-label="筛选知识条目"/>
+     {term && <button type="button" className="provider-clear-btn" aria-label="清空筛选" onClick={() => setTerm('')}><X size={13}/></button>}
+    </label>
+    {projects.length > 1 && (
+     <label className="select">
+      <Folder size={15} aria-hidden="true"/>
+      <select aria-label="按项目筛选知识库" value={projectFilter} onChange={e => setProjectFilter(e.target.value)}>
+       <option value="">全部项目</option>
+       {projects.map(name => <option key={name} value={name}>{name}</option>)}
+      </select>
+      <ChevronDown size={13} aria-hidden="true"/>
+     </label>
+    )}
+    <span className="muted notes-count">{filtered.length} 条</span>
+   </div>
+   {filtered.length === 0 ? (
+    <Empty icon={<Search size={24}/>} title="没有匹配的知识条目">
+     <p>试试更换关键词或清空项目筛选。</p>
+     <button type="button" className="button secondary" onClick={() => { setTerm(''); setProjectFilter(''); }}>重置筛选</button>
+    </Empty>
+   ) : (
+    <div className="notes-list">
+     {filtered.map(n => {
+      const sess = sessions.get(n.sessionId);
+      const copyId = `note-${n.id}`;
+      return <article className="note-card" key={n.id}>
+       <div className="note-card-head">
+        <div>
+         <div className="note-card-meta">
+          {sess && <AgentBadge source={sess}/>}
+          {sess?.project && <span className="provider-tag">{sess.project}</span>}
+          {n.topic.status && topicStatus[n.topic.status] && <span className="topic-status" data-status={n.topic.status}>{topicStatus[n.topic.status]}</span>}
+         </div>
+         <h3>{n.topic.title}</h3>
+        </div>
+        <div className="note-card-actions">
+         <button type="button" className="button secondary" onClick={() => void copyText(copyId, noteToMarkdown(n, sess))}>
+          {copiedKey === copyId ? <Check size={14}/> : <Copy size={14}/>}
+          {copiedKey === copyId ? '已复制' : '复制'}
+         </button>
+         <button type="button" className="button secondary" onClick={() => {
+          const id = n.topic.evidenceStale ? undefined : n.topic.evidence[0];
+          open(n.sessionId, id, 'raw', id ? n.topic.evidenceVersions?.[id] : undefined);
+         }}>原文 <ArrowUpRight size={14}/></button>
+         {!demo && (
+          <button
+           type="button"
+           className={`button text-button note-delete-btn${confirmDeleteId === n.id ? ' is-confirm' : ''}`}
+           disabled={deletingId === n.id}
+           onClick={() => confirmDeleteId === n.id ? void removeNote(n.id) : setConfirmDeleteId(n.id)}
+          >
+           <Trash2 size={14}/>
+           {deletingId === n.id ? '删除中…' : confirmDeleteId === n.id ? '确认删除' : '删除'}
+          </button>
+         )}
+        </div>
+       </div>
+       <dl className="note-card-facts">
+        {n.topic.lesson && <div><dt>经验</dt><dd>{n.topic.lesson}</dd></div>}
+        {n.topic.problem && <div><dt>问题</dt><dd>{n.topic.problem}</dd></div>}
+        {n.topic.approach && <div><dt>做法</dt><dd>{n.topic.approach}</dd></div>}
+        {n.topic.outcome && <div><dt>结果</dt><dd>{n.topic.outcome}</dd></div>}
+        {n.topic.exercise && <div><dt>练习</dt><dd>{n.topic.exercise}</dd></div>}
+       </dl>
+       {n.topic.evidenceStale && <p className="feedback error">原文依据已变更或需要核对。</p>}
+      </article>;
+     })}
+    </div>
+   )}
+  </>}
  </>;
 }
 

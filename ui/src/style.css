@@ -1028,7 +1028,26 @@ kbd { padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; font: i
 .onboarding-preview-facts dt { color: var(--muted); font-weight: 600; }
 .onboarding-preview-facts dd { margin: 0; color: var(--ink); }
 .auto-range-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 7px 10px 7px 12px; margin-bottom: 12px; border: 1px solid #d4e3f3; border-radius: 6px; background: #f5f9ff; color: #2b4c73; font-size: 13px; }
+.auto-range-banner.is-warning { border-color: #f3dfa0; background: #fffcf0; color: #8c5a12; }
 .auto-range-actions { display: inline-flex; align-items: center; gap: 4px; }
+
+.notes-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
+.notes-search { width: min(100%, 320px); }
+.notes-count { margin-left: auto; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.notes-list { display: grid; gap: 12px; }
+.note-card { display: grid; gap: 10px; padding: 15px 16px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); transition: border-color .14s ease; }
+.note-card:hover { border-color: #c5d6e8; }
+.note-card-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 14px; }
+.note-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+.note-card-head h3 { font-size: 15px; line-height: 1.35; }
+.note-card-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-shrink: 0; }
+.note-card-actions .button { min-height: 30px; padding: 3px 9px; font-size: 12.5px; }
+.note-delete-btn { color: var(--muted); }
+.note-delete-btn:hover, .note-delete-btn.is-confirm { color: #b91c1c; }
+.note-card-facts { display: grid; gap: 6px; margin: 0; font-size: 13px; line-height: 1.5; }
+.note-card-facts > div { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 8px; align-items: baseline; }
+.note-card-facts dt { font-size: 12px; font-weight: 600; color: var(--muted); }
+.note-card-facts dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
 .cold-scan-grid { list-style: none; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 8px 0 6px; padding: 0; max-width: 640px; }
 .cold-scan-item { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); font-size: 12px; }
 .cold-scan-item strong { color: var(--ink); font-weight: 600; }

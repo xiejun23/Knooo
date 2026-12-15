@@ -243,6 +243,7 @@ func (a *app) routes(ui http.Handler, version, changelog string) http.Handler {
 	mux.HandleFunc("POST /api/backup", a.restoreBackup)
 	mux.HandleFunc("GET /api/notes", a.notes)
 	mux.HandleFunc("POST /api/notes", a.saveNote)
+	mux.HandleFunc("POST /api/notes/delete", a.deleteNote)
 	mux.HandleFunc("GET /api/report", a.report)
 	mux.HandleFunc("POST /api/report", a.report)
 	mux.HandleFunc("GET /api/report/history", a.reportHistory)
@@ -628,6 +629,28 @@ func (a *app) saveNote(w http.ResponseWriter, r *http.Request) {
 	content, _ := json.Marshal(n.Topic)
 	if _, err := a.db.Exec(`INSERT INTO notes(session, content) VALUES(?,?) ON CONFLICT(session, content) DO NOTHING`, n.SessionID, string(content)); err != nil {
 		http.Error(w, "无法保存知识条目", 500)
+		return
+	}
+	jsonReply(w, map[string]bool{"ok": true})
+}
+
+func (a *app) deleteNote(w http.ResponseWriter, r *http.Request) {
+	if a.demo {
+		http.Error(w, "演示工作区无法删除知识条目", 400)
+		return
+	}
+	var body struct {
+		ID int64 `json:"id"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.ID <= 0 {
+		http.Error(w, "无效的知识条目 ID", 400)
+		return
+	}
+	if _, err := a.db.ExecContext(r.Context(), `DELETE FROM notes WHERE id = ?`, body.ID); err != nil {
+		http.Error(w, "无法删除知识条目", 500)
 		return
 	}
 	jsonReply(w, map[string]bool{"ok": true})
