@@ -10,6 +10,66 @@ import (
 	"github.com/xiejun23/Knooo/internal/sessions"
 )
 
+func demoProfiles() []modelConnection {
+	return []modelConnection{
+		{
+			ID:           "DEMOOPENROUTER000000000001",
+			Preset:       "openrouter",
+			Icon:         "openrouter",
+			APIProtocol:  "chat",
+			Name:         "OpenRouter · 演示",
+			BaseURL:      "https://openrouter.ai/api/v1",
+			Model:        "claude-sonnet-4-6",
+			Ready:        true,
+			HasKey:       true,
+			BillingMode:  "payg",
+			InputBudget:  24000,
+			OutputBudget: 4096,
+		},
+		{
+			ID:           "DEMODEEPSEEK00000000000002",
+			Preset:       "deepseek",
+			Icon:         "deepseek",
+			APIProtocol:  "chat",
+			Name:         "DeepSeek · 演示",
+			BaseURL:      "https://api.deepseek.com",
+			Model:        "deepseek-chat",
+			Ready:        true,
+			HasKey:       true,
+			BillingMode:  "payg",
+			InputBudget:  24000,
+			OutputBudget: 4096,
+		},
+		{
+			ID:           "DEMOOLLAMA0000000000000003",
+			Preset:       "gateway",
+			Icon:         "ollama",
+			GatewayAPI:   "chat",
+			Name:         "Ollama · 本地免费",
+			BaseURL:      "http://127.0.0.1:11434/v1",
+			Model:        "qwen2.5-coder:14b",
+			Ready:        true,
+			BillingMode:  "free",
+			InputBudget:  16000,
+			OutputBudget: 4096,
+		},
+		{
+			ID:           "DEMOOPENAI0000000000000004",
+			Preset:       "openai",
+			Icon:         "openai",
+			APIProtocol:  "responses",
+			Name:         "GPT 网关 · 演示",
+			BaseURL:      "https://api.openai.com/v1",
+			Model:        "gpt-5-mini",
+			Ready:        true,
+			HasKey:       true,
+			BillingMode:  "payg",
+			InputBudget:  24000,
+			OutputBudget: 4096,
+		},
+	}
+}
+
 func (a *app) demoReviews() error {
 	reviews := []struct{ title, problem, approach, outcome, status string }{
 		{"并发回调按订单去重", "避免同一订单被扣款两次", "扣款和状态更新在同一事务提交", "并发回调测试通过", "verified"},

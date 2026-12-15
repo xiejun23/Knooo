@@ -335,6 +335,9 @@ func convertCurrency(amount float64, fromCurrency, toCurrency string, usdToCny f
 }
 
 func isLocalFreeConnection(profile modelConnection) bool {
+	if profile.BillingMode == "free" {
+		return true
+	}
 	if profile.Preset != "gateway" {
 		return false
 	}
@@ -739,13 +742,19 @@ cache_read=excluded.cache_read, cache_write=excluded.cache_write`, body.Connecti
 
 func (a *app) demoUsage(now time.Time) error {
 	_, err := a.db.Exec(`INSERT INTO model_usage(occurred_at, connection_id, connection_name, model, metered, input, output, cache_read, cache_write, total, reported_usd) VALUES
-(?, 'demo-router', 'OpenRouter · 演示', '示例模型 A', 1, 54400, 7900, 28000, 0, 90300, 0.2748),
-(?, 'demo-router', 'OpenRouter · 演示', '示例模型 A', 1, 32400, 5100, 8000, 0, 45500, 0.1834),
-(?, 'demo-gateway', '本机网关 · 演示', '示例模型 B', 1, 24800, 3200, 1600, 0, 29600, NULL),
-(?, 'demo-gateway', '本机网关 · 演示', '示例模型 B', 1, 18200, 2500, 7500, 0, 28200, NULL),
-(?, 'demo-custom', '兼容服务 · 演示', '示例模型 C', 1, 12000, 2400, 0, 0, 14400, NULL);
-INSERT INTO model_usage_prices(connection_id, model, currency, input, output, cache_read) VALUES ('demo-gateway', '示例模型 B', 'CNY', 6, 24, 1.5);
-INSERT INTO settings(name, content) VALUES ('usage:settings', '{"displayCurrency":"auto","usdToCny":7.2,"budgetAmount":10,"budgetCurrency":"CNY","budgetPeriod":"monthly"}') ON CONFLICT(name) DO NOTHING;`,
-		now.Unix(), now.AddDate(0, 0, -2).Unix(), now.Unix(), now.AddDate(0, 0, -4).Unix(), now.Unix())
+(?, 'demo-router', 'OpenRouter · 演示', 'claude-sonnet-4-6', 1, 54400, 7900, 28000, 0, 90300, 0.2748),
+(?, 'demo-router', 'OpenRouter · 演示', 'claude-sonnet-4-6', 1, 32400, 5100, 14000, 0, 51500, 0.1834),
+(?, 'demo-router', 'OpenRouter · 演示', 'claude-sonnet-4-6', 1, 41200, 6200, 19500, 0, 66900, 0.2140),
+(?, 'demo-gateway', 'DeepSeek · 演示', 'deepseek-chat', 1, 24800, 3200, 16000, 0, 44000, NULL),
+(?, 'demo-gateway', 'DeepSeek · 演示', 'deepseek-chat', 1, 18200, 2500, 11500, 0, 32200, NULL),
+(?, 'demo-gateway', 'DeepSeek · 演示', 'deepseek-chat', 1, 31500, 4400, 22000, 0, 57900, NULL),
+(?, 'demo-custom', 'GPT 网关 · 演示', 'gpt-5-mini', 1, 22000, 3800, 9000, 0, 34800, 0.0840),
+(?, 'demo-custom', 'GPT 网关 · 演示', 'gpt-5-mini', 1, 16400, 2900, 6200, 0, 25500, 0.0620),
+(?, 'demo-other', '自建兼容 · 演示', 'custom-internal-v1', 1, 12000, 2400, 0, 0, 14400, NULL);
+INSERT INTO model_usage_prices(connection_id, model, currency, input, output, cache_read) VALUES ('demo-gateway', 'deepseek-chat', 'CNY', 2, 8, 0.5);
+INSERT INTO settings(name, content) VALUES ('usage:settings', '{"displayCurrency":"auto","usdToCny":7.2,"budgetAmount":15,"budgetCurrency":"CNY","budgetPeriod":"monthly"}') ON CONFLICT(name) DO NOTHING;`,
+		now.Unix(), now.AddDate(0, 0, -1).Unix(), now.AddDate(0, 0, -3).Unix(),
+		now.Unix(), now.AddDate(0, 0, -2).Unix(), now.AddDate(0, 0, -4).Unix(),
+		now.AddDate(0, 0, -1).Unix(), now.AddDate(0, 0, -5).Unix(), now.Unix())
 	return err
 }
