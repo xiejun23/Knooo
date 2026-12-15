@@ -24,6 +24,31 @@ export function reasoningBadgeLabel(effort?: ReasoningEffort): string {
  return reasoningOptions.find(option => option.id === (effort ?? ''))?.badge ?? '';
 }
 
+export function billingBadgeInfo(profile: Profile): { label: string; kind: 'free' | 'subscription' | 'payg' } {
+ const mode = profile.billingMode;
+ if (mode === 'free' || (profile.preset === 'gateway' && (profile.icon === 'ollama' || profile.icon === 'lmstudio' || /:(11434|1234)\b/.test(profile.baseUrl)))) {
+  return { label: '本地免费', kind: 'free' };
+ }
+ if (mode === 'subscription') {
+  const sym = profile.planCurrency === 'USD' ? '$' : '¥';
+  if (profile.planName && profile.planPrice && profile.planPrice > 0) {
+   return { label: `${profile.planName} · ${sym}${profile.planPrice}/月`, kind: 'subscription' };
+  }
+  if (profile.planName) return { label: profile.planName, kind: 'subscription' };
+  if (profile.planPrice && profile.planPrice > 0) return { label: `套餐 ${sym}${profile.planPrice}/月`, kind: 'subscription' };
+  return { label: '套餐订阅', kind: 'subscription' };
+ }
+ return { label: '按量 API', kind: 'payg' };
+}
+
+export type BillingMode = '' | 'payg' | 'subscription' | 'free';
+
+export const billingModeOptions: { id: BillingMode; label: string; hint: string }[] = [
+ { id: 'payg', label: '按量 API Key', hint: '按实际 Token 用量估算费用，受费用护栏上限保护。' },
+ { id: 'subscription', label: '包月 / 套餐', hint: '适用于中转月卡或第三方包月套餐，可记录月费参考。' },
+ { id: 'free', label: '本地免费', hint: '适用于 Ollama、LM Studio 或免费额度，不计入费用上限。' },
+];
+
 export type Profile = {
  id: string;
  preset: string;
@@ -33,6 +58,10 @@ export type Profile = {
  ready: boolean;
  hasKey?: boolean;
  disabled?: boolean;
+ billingMode?: BillingMode;
+ planName?: string;
+ planPrice?: number;
+ planCurrency?: 'CNY' | 'USD';
  reasoningEffort?: ReasoningEffort;
  inputBudget: number;
  outputBudget: number;
@@ -64,7 +93,7 @@ export type QuickInputAction = {
  apiKey?: string;
 };
 
-export const relayPresets = new Set(['openrouter', 'siliconflow', 'compatible']);
+export const relayPresets = new Set(['openrouter', 'siliconflow', 'groq', 'together', 'oneapi', 'compatible']);
 
 export const presetIcons: Readonly<Partial<Record<string, string>>> = {
  openai: 'openai',
@@ -75,6 +104,8 @@ export const presetIcons: Readonly<Partial<Record<string, string>>> = {
  moonshot: 'kimi',
  minimax: 'minimax',
  zhipu: 'zhipu',
+ grok: 'grok',
+ mistral: 'mistral',
  openrouter: 'openrouter',
  siliconflow: 'siliconflow',
 };
@@ -85,13 +116,19 @@ const presetKeywords: Readonly<Partial<Record<string, string>>> = {
  gemini: 'google gemini',
  deepseek: 'deepseek 深度求索',
  dashscope: 'qwen 通义 阿里 百炼 dashscope',
+ volcengine: 'volcengine doubao 豆包 火山 字节 ark',
  moonshot: 'kimi moonshot 月之暗面',
  minimax: 'minimax minimaxi 海螺',
  zhipu: 'zhipu glm 智谱 bigmodel',
+ grok: 'grok xai 马斯克',
+ mistral: 'mistral codestral',
  openrouter: 'openrouter 聚合 中转',
  siliconflow: 'siliconflow 硅基流动 中转',
+ groq: 'groq llama 极速 推理',
+ together: 'together ai 开源',
+ oneapi: 'oneapi newapi 自建 中转 聚合',
  compatible: 'custom openai compatible 自定义 中转',
- gateway: 'local gateway 本机 网关 ollama lmstudio magpie ccswitch',
+ gateway: 'local gateway 本机 网关 ollama lmstudio vllm magpie ccswitch',
 };
 
 export function emptyProfile(preset: Preset): Profile {

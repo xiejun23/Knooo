@@ -31,7 +31,11 @@ func (a *app) importCandidates() []importCandidate {
 		return nil
 	}
 	configDir, _ := os.UserConfigDir()
-	return a.connectionsFromSources(discoverSources(home, configDir))
+	var sources []sourceConnection
+	sources = append(sources, discoverLocalRuntimes()...)
+	sources = append(sources, discoverSources(home, configDir)...)
+	sources = append(sources, discoverEnvConnections(os.Getenv)...)
+	return a.connectionsFromSources(sources)
 }
 
 func (a *app) connectionsFromSources(sources []sourceConnection) []importCandidate {

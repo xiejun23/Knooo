@@ -8,11 +8,14 @@ import {
 } from 'lucide-react';
 import { EagleLoading } from './eagle';
 import {
+ UsageDonut,
  UsageTrend,
  convertCost,
+ donutPalette,
  formatExactMoney,
  formatMoney,
  type DisplayCurrency,
+ type DonutItem,
  type UsagePoint,
 } from './usage-trend';
 import './usage.css';
@@ -430,17 +433,22 @@ function UsageContent({
  rows,
  trend,
  settings,
+ days,
  api,
  refresh,
+ onOpenFx,
 }: {
  rows: UsageRow[];
  trend: UsagePoint[];
  settings: UsageSettings;
+ days: number;
  api: Api;
  refresh: () => void;
+ onOpenFx: () => void;
 }) {
  const [sort, setSort] = useState<Ranking>('cost');
  const [rowFilter, setRowFilter] = useState<RowFilter>('all');
+ const [modelFilter, setModelFilter] = useState<string>('');
  const [edit, setEdit] = useState<UsageRow>();
  const activeButton = useRef<HTMLButtonElement>(null);
 
@@ -501,12 +509,75 @@ function UsageContent({
  const unsplit = totalTokens - parts.reduce((sum, part) => sum + part.value, 0);
  if (unsplit > 0) parts.push({ key: 'unsplit', label: '未细分', value: unsplit });
 
- const visibleRows = (rowFilter === 'unknown' ? rows.filter(r => r.unknown > 0) : rows);
+ const visibleRows = rows.filter(r => {
+  if (rowFilter === 'unknown' && r.unknown <= 0) return false;
+  if (modelFilter && `${r.connectionId}::${r.model}` !== modelFilter) return false;
+  return true;
+ });
  const ordered = [...visibleRows].sort(
   (a, b) => rankValue(b, sort, settings.usdToCny) - rankValue(a, sort, settings.usdToCny) ||
    a.model.localeCompare(b.model) ||
    a.connectionId.localeCompare(b.connectionId),
  );
+
+ // Daily burn rate & budget projection
+ const activeDays = Math.max(1, days > 0 ? days : Math.max(1, trend.length));
+ const dailyBurn = hasCost ? unifiedAmount / activeDays : 0;
+ const budgetCurrency = settings.budgetCurrency ?? 'CNY';
+ const budgetAmount = settings.budgetAmount ?? 0;
+ const spentInBudgetCur = hasCost ? convertCost(sumUSD, sumCNY, budgetCurrency, settings.usdToCny) : 0;
+ const budgetPct = budgetAmount > 0 ? (spentInBudgetCur / budgetAmount) * 100 : 0;
+ const budgetTone = budgetPct >= 85 ? 'red' : budgetPct >= 60 ? 'yellow' : 'green';
+ const projectedMonth = dailyBurn * 30;
+
+ // Estimate Prompt Cache savings from input vs cacheRead price differential
+ let savedCacheAmount = 0;
+ for (const row of rows) {
+  if (row.cacheRead <= 0) continue;
+  const price = row.price ?? row.referencePrice;
+  if (!price || price.input <= 0) continue;
+  const cacheRate = price.cacheRead ?? price.input * 0.1;
+  if (price.input > cacheRate) {
+   const diff = ((row.cacheRead * (price.input - cacheRate)) / 1_000_000);
+   savedCacheAmount += price.currency === primaryCurrency
+    ? diff
+    : (price.currency === 'USD' ? diff * settings.usdToCny : diff / settings.usdToCny);
+  }
+ }
+
+ // Build Donut breakdown items (by cost if available, else by tokens)
+ const donutItems: DonutItem[] = (() => {
+  const scored = rows.map(row => {
+   const usd = rowUnifiedUSD(row, settings.usdToCny);
+   const costInPrimary = usd >= 0 ? convertCost(usd, 0, primaryCurrency, settings.usdToCny) : 0;
+   const val = hasCost ? costInPrimary : row.total;
+   return {
+    key: `${row.connectionId}::${row.model}`,
+    label: row.model,
+    sublabel: row.connectionName,
+    value: val,
+    displayValue: hasCost ? formatMoney(val, primaryCurrency) : compactNumbers.format(val),
+   };
+  }).filter(item => item.value > 0).sort((a, b) => b.value - a.value);
+  if (scored.length <= 5) return scored;
+  const top = scored.slice(0, 5);
+  const restVal = scored.slice(5).reduce((s, x) => s + x.value, 0);
+  top.push({
+   key: '__others__',
+   label: `其他 ${scored.length - 5} 项`,
+   sublabel: '合并展示',
+   value: restVal,
+   displayValue: hasCost ? formatMoney(restVal, primaryCurrency) : compactNumbers.format(restVal),
+  });
+  return top;
+ })();
+ const totalUnifiedForShare = hasCost
+  ? rows.reduce((s, r) => { const u = rowUnifiedUSD(r, settings.usdToCny); return s + (u > 0 ? u : 0); }, 0)
+  : totalTokens;
+ const colorByKey = new Map<string, string>();
+ donutItems.forEach((item, idx) => {
+  if (item.key !== '__others__') colorByKey.set(item.key, donutPalette[idx % donutPalette.length]);
+ });
 
  function closeEditor() {
   setEdit(undefined);
@@ -515,7 +586,7 @@ function UsageContent({
 
  return (
   <>
-   <div className="usage-summary" aria-label="用量概览">
+   <div className="usage-summary usage-summary-4" aria-label="用量概览">
     <section className="usage-kpi primary">
      <h2>费用估算</h2>
      <strong title={hasCost ? `${hasUSD ? formatExactMoney(sumUSD, 'USD') : ''}${mixedCurrencies ? ' + ' : ''}${hasCNY ? formatExactMoney(sumCNY, 'CNY') : ''}` : undefined}>
@@ -523,52 +594,84 @@ function UsageContent({
      </strong>
      <small>
       {hasCost
-       ? (shouldConvert
-        ? `原币种 ${rawBreakdownParts.join(' + ')}`
-        : reportedCount > 0
-         ? `含 ${integers.format(reportedCount)} 次供应商实报（${formatMoney(reportedTotalUSD, 'USD')}）`
-         : `${integers.format(pricedRequests)} 次请求已计价`)
-       : '尚无已计价请求，可在下方为模型设置单价'}
+       ? `${days > 1 ? `日均 ${formatMoney(dailyBurn, primaryCurrency)}` : `${integers.format(pricedRequests)} 次计价`}${shouldConvert ? ` · ${rawBreakdownParts.join(' + ')}` : ''}`
+       : '暂无已计价记录'}
      </small>
     </section>
 
     <section className="usage-kpi">
-     <h2>Token 消耗</h2>
+     <div className="usage-kpi-head">
+      <h2>额度</h2>
+      {budgetAmount > 0 && <span className={`usage-kpi-pill tone-${budgetTone}`}>{Math.round(budgetPct)}%</span>}
+     </div>
+     {budgetAmount > 0 ? (
+      <>
+       <strong>{formatMoney(budgetAmount, budgetCurrency)}</strong>
+       <div className="usage-kpi-meter" aria-hidden="true">
+        <span className={`tone-${budgetTone}`} style={{ width: `${Math.min(100, budgetPct)}%` }} />
+       </div>
+       <small>
+        {settings.budgetPeriod === 'daily' ? '日限' : '月限'}
+        {hasCost && dailyBurn > 0 ? ` · 月均 ≈ ${formatMoney(projectedMonth, primaryCurrency)}` : ''}
+       </small>
+      </>
+     ) : (
+      <>
+       <strong>不限</strong>
+       <small>
+        <button type="button" className="text-button usage-inline-link" onClick={onOpenFx}>设置上限</button>
+       </small>
+      </>
+     )}
+    </section>
+
+    <section className="usage-kpi">
+     <h2>Token</h2>
      <strong title={totalCount ? `${integers.format(totalTokens)} Token` : undefined}>
       {totalCount ? compactNumbers.format(totalTokens) : '—'}
      </strong>
      <small>
-      {totalCount
-       ? `${integers.format(totalTokens)} Token${cacheHitPct > 0 ? ` · 缓存命中 ${cacheHitPct}%` : ''}`
-       : `${integers.format(requests)} 次请求未返回 Token`}
-     </small>
-    </section>
-
-    <section className="usage-kpi">
-     <h2>计费覆盖</h2>
-     <strong>
-      {requests > 0 ? `${coveragePct}%` : '—'}
-      {unknown > 0 && <em>（{integers.format(unknown)} 次未计价）</em>}
-     </strong>
-     <small>
-      共 {integers.format(requests)} 次请求，{integers.format(pricedRequests)} 次已计费
+      {integers.format(requests)} 次请求 · 覆盖 {coveragePct}%
       {unknown > 0 && rowFilter !== 'unknown' && (
        <>
         {' · '}
         <button type="button" className="text-button usage-inline-link" onClick={() => setRowFilter('unknown')}>
-         仅看未计价
+         {unknown} 待定价
         </button>
        </>
       )}
      </small>
     </section>
+
+    <section className="usage-kpi">
+     <div className="usage-kpi-head">
+      <h2>缓存节省</h2>
+      {cacheHitPct > 0 && <span className="usage-kpi-pill tone-green">{cacheHitPct}%</span>}
+     </div>
+     <strong>{savedCacheAmount > 0.0001 ? formatMoney(savedCacheAmount, primaryCurrency) : totalCacheRead > 0 ? compactNumbers.format(totalCacheRead) : '—'}</strong>
+     <small>
+      {totalCacheRead > 0
+       ? `缓存读取 ${compactNumbers.format(totalCacheRead)} Token`
+       : '暂无缓存命中'}
+     </small>
+    </section>
    </div>
 
-   <UsageTrend
-    points={trend}
-    displayCurrency={settings.displayCurrency}
-    usdToCny={settings.usdToCny}
-   />
+   <div className="usage-charts-grid">
+    <UsageTrend
+     points={trend}
+     displayCurrency={settings.displayCurrency}
+     usdToCny={settings.usdToCny}
+    />
+    <UsageDonut
+     title={hasCost ? '费用占比' : 'Token 占比'}
+     items={donutItems}
+     centerTotal={hasCost ? formatMoney(unifiedAmount, primaryCurrency) : compactNumbers.format(totalTokens)}
+     centerCaption={hasCost ? '合计' : '总计'}
+     selectedKey={modelFilter}
+     onSelect={key => setModelFilter(key === '__others__' ? '' : key)}
+    />
+   </div>
 
    <section className="usage-tokens" aria-label="Token 构成">
     <header>
@@ -642,8 +745,22 @@ function UsageContent({
          <Fragment key={JSON.stringify([row.connectionId, row.model])}>
           <tr className={open ? 'usage-row-editing' : undefined}>
            <th scope="row">
-            <strong>{row.model}</strong>
-            <small>{row.connectionName} · {integers.format(row.requests)} 次请求</small>
+            <span className="usage-model-title">
+             <i className="usage-model-dot" style={{ background: colorByKey.get(`${row.connectionId}::${row.model}`) ?? '#cbd5e1' }} aria-hidden="true" />
+             <strong>{row.model}</strong>
+            </span>
+            <small>{row.connectionName} · {integers.format(row.requests)} 次</small>
+            {totalUnifiedForShare > 0 && (() => {
+             const u = hasCost ? Math.max(0, rowUnifiedUSD(row, settings.usdToCny)) : row.total;
+             const share = Math.round((u / totalUnifiedForShare) * 100);
+             const swatch = colorByKey.get(`${row.connectionId}::${row.model}`) ?? '#3b82f6';
+             return share > 0 ? (
+              <div className="usage-row-share" aria-label={`占比 ${share}%`}>
+               <span className="usage-row-share-track"><i style={{ width: `${share}%`, background: swatch }} /></span>
+               <em>{share}%</em>
+              </div>
+             ) : null;
+            })()}
            </th>
            <td data-label="Token 明细">
             <span className="usage-cell-main">{row.totalCount ? integers.format(row.total) : '—'}</span>
@@ -719,7 +836,7 @@ function UsageContent({
      </table>
     </div>
     <p className="usage-footnote">
-     计费优先级：供应商上报金额 &gt; 自定义单价 &gt; 网关目录价 &gt; 内置多厂商公开参考价（支持国内 CNY 与海外 USD 市场自动识别及本地免费模型）。自定义单价随时可修改或一键恢复自动估算。
+     按实报金额、自定义单价或公开参考价估算，可随时调整单价。
     </p>
    </section>
   </>
@@ -860,8 +977,10 @@ export function UsageDashboard({ api, onSettings, onBudgetChange }: { api: Api; 
      rows={data.rows}
      trend={data.trend}
      settings={settings}
+     days={days}
      api={api}
      refresh={() => setRefresh(value => value + 1)}
+     onOpenFx={() => setShowFx(true)}
     />
    ) : (
     <div className="empty">

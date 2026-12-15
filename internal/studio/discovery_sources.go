@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -46,6 +48,237 @@ func discoverSources(home, configDir string) []sourceConnection {
 	if readDiscoveryJSON(path, &settings) {
 		found = appendAgentConnection(found, "claude-code", path, "Claude Code", "claude", "", settings)
 	}
+	found = append(found, discoverCodex(home)...)
+	found = append(found, discoverOpenCode(home, configDir)...)
+	return found
+}
+
+func discoverCodex(home string) []sourceConnection {
+	codexDir := discoveryPath(home, ".codex")
+	if codexDir == "" {
+		return nil
+	}
+	var auth struct {
+		OpenAIKey string `json:"OPENAI_API_KEY"`
+	}
+	if !readDiscoveryJSON(discoveryPath(codexDir, "auth.json"), &auth) {
+		return nil
+	}
+	key := strings.TrimSpace(auth.OpenAIKey)
+	if key == "" || !discoveryAPIKey(key) {
+		return nil
+	}
+	base := "https://api.openai.com/v1"
+	model := ""
+	cfgPath := discoveryPath(codexDir, "config.toml")
+	if discoveryRegularFile(cfgPath, discoveryConfigLimit) {
+		if raw, err := os.ReadFile(cfgPath); err == nil {
+			for _, line := range strings.Split(string(raw), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				k, v, ok := strings.Cut(trimmed, "=")
+				if !ok {
+					continue
+				}
+				k = strings.TrimSpace(k)
+				v = strings.Trim(strings.TrimSpace(v), `"'`)
+				if k == "model" && model == "" && v != "" {
+					model = v
+				}
+				if k == "base_url" && v != "" {
+					base = v
+				}
+			}
+		}
+	}
+	return appendDiscoveryConnection(nil, "codex", discoveryPath(codexDir, "auth.json"), "Codex CLI", "openai", "responses", base, key, model)
+}
+
+func discoverOpenCode(home, configDir string) []sourceConnection {
+	var paths []string
+	for _, dir := range []string{configDir, discoveryPath(home, ".config")} {
+		p := discoveryPath(dir, "opencode", "opencode.json")
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	var found []sourceConnection
+	seen := map[string]bool{}
+	for _, p := range paths {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		var cfg struct {
+			Provider map[string]struct {
+				Name    string `json:"name"`
+				Options struct {
+					BaseURL string `json:"baseURL"`
+					APIKey  string `json:"apiKey"`
+				} `json:"options"`
+				Models map[string]json.RawMessage `json:"models"`
+			} `json:"provider"`
+		}
+		if !readDiscoveryJSON(p, &cfg) {
+			continue
+		}
+		for id, prov := range cfg.Provider {
+			base := strings.TrimSpace(prov.Options.BaseURL)
+			key := strings.TrimSpace(prov.Options.APIKey)
+			if base == "" || key == "" {
+				continue
+			}
+			name := strings.TrimSpace(prov.Name)
+			if name == "" {
+				name = id
+			}
+			model := ""
+			for m := range prov.Models {
+				model = m
+				break
+			}
+			icon := inferDiscoveryIcon(id, base)
+			found = appendDiscoveryConnection(found, "opencode", p+"#"+id, name, icon, "chat", base, key, model)
+		}
+	}
+	return found
+}
+
+func inferDiscoveryIcon(hint, base string) string {
+	lower := strings.ToLower(hint + " " + base)
+	switch {
+	case strings.Contains(lower, "deepseek"):
+		return "deepseek"
+	case strings.Contains(lower, "anthropic") || strings.Contains(lower, "claude"):
+		return "claude"
+	case strings.Contains(lower, "gemini") || strings.Contains(lower, "google"):
+		return "gemini"
+	case strings.Contains(lower, "openrouter"):
+		return "openrouter"
+	case strings.Contains(lower, "dashscope") || strings.Contains(lower, "qwen"):
+		return "qwen"
+	case strings.Contains(lower, "moonshot") || strings.Contains(lower, "kimi"):
+		return "kimi"
+	case strings.Contains(lower, "siliconflow"):
+		return "siliconflow"
+	case strings.Contains(lower, "zhipu") || strings.Contains(lower, "bigmodel"):
+		return "zhipu"
+	case strings.Contains(lower, "minimax"):
+		return "minimax"
+	case strings.Contains(lower, "openai"):
+		return "openai"
+	default:
+		return "generic"
+	}
+}
+
+func discoverEnvConnections(getenv func(string) string) []sourceConnection {
+	specs := []struct {
+		envVar, name, icon, protocol, base, defaultModel string
+	}{
+		{"DEEPSEEK_API_KEY", "DeepSeek (环境变量)", "deepseek", "chat", "https://api.deepseek.com", "deepseek-chat"},
+		{"OPENAI_API_KEY", "OpenAI (环境变量)", "openai", "responses", "https://api.openai.com/v1", "gpt-5-mini"},
+		{"ANTHROPIC_API_KEY", "Anthropic (环境变量)", "claude", "anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4-6"},
+		{"GEMINI_API_KEY", "Google Gemini (环境变量)", "gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash"},
+		{"OPENROUTER_API_KEY", "OpenRouter (环境变量)", "openrouter", "chat", "https://openrouter.ai/api/v1", ""},
+		{"DASHSCOPE_API_KEY", "阿里云百炼 (环境变量)", "qwen", "chat", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"},
+		{"MOONSHOT_API_KEY", "Kimi (环境变量)", "kimi", "chat", "https://api.moonshot.cn/v1", ""},
+		{"SILICONFLOW_API_KEY", "硅基流动 (环境变量)", "siliconflow", "chat", "https://api.siliconflow.cn/v1", ""},
+		{"ZHIPU_API_KEY", "智谱 GLM (环境变量)", "zhipu", "chat", "https://open.bigmodel.cn/api/paas/v4", ""},
+	}
+	var found []sourceConnection
+	for _, spec := range specs {
+		key := strings.TrimSpace(getenv(spec.envVar))
+		if key == "" {
+			continue
+		}
+		found = appendDiscoveryConnection(found, "env", "env:"+spec.envVar, spec.name, spec.icon, spec.protocol, spec.base, key, spec.defaultModel)
+	}
+	return found
+}
+
+func discoverLocalRuntimes() []sourceConnection {
+	client := &http.Client{Timeout: 260 * time.Millisecond}
+	var mu sync.Mutex
+	var found []sourceConnection
+	var wg sync.WaitGroup
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		resp, err := client.Get("http://127.0.0.1:11434/api/tags")
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return
+		}
+		var payload struct {
+			Models []struct {
+				Name string `json:"name"`
+			} `json:"models"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&payload) != nil {
+			return
+		}
+		model := ""
+		if len(payload.Models) > 0 {
+			model = strings.TrimSpace(payload.Models[0].Name)
+		}
+		profile := modelConnection{
+			Preset:      "gateway",
+			GatewayAPI:  "chat",
+			Name:        "Ollama (本地免费)",
+			Icon:        "ollama",
+			BaseURL:     "http://127.0.0.1:11434/v1",
+			Model:       model,
+			BillingMode: "free",
+		}
+		mu.Lock()
+		found = append(found, sourceConnection{source: "ollama", ref: "local:ollama", profile: profile})
+		mu.Unlock()
+	}()
+
+	go func() {
+		defer wg.Done()
+		resp, err := client.Get("http://127.0.0.1:1234/v1/models")
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return
+		}
+		var payload struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&payload) != nil {
+			return
+		}
+		model := ""
+		if len(payload.Data) > 0 {
+			model = strings.TrimSpace(payload.Data[0].ID)
+		}
+		profile := modelConnection{
+			Preset:      "gateway",
+			GatewayAPI:  "chat",
+			Name:        "LM Studio (本地免费)",
+			Icon:        "lmstudio",
+			BaseURL:     "http://127.0.0.1:1234/v1",
+			Model:       model,
+			BillingMode: "free",
+		}
+		mu.Lock()
+		found = append(found, sourceConnection{source: "lmstudio", ref: "local:lmstudio", profile: profile})
+		mu.Unlock()
+	}()
+
+	wg.Wait()
 	return found
 }
 

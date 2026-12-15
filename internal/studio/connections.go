@@ -33,9 +33,13 @@ type modelConnection struct {
 	Ready           bool   `json:"ready"`
 	HasKey          bool   `json:"hasKey,omitempty"`
 	Disabled        bool   `json:"disabled,omitempty"`
-	ReasoningEffort string `json:"reasoningEffort,omitempty"`
-	InputBudget     int    `json:"inputBudget"`
-	OutputBudget    int    `json:"outputBudget"`
+	ReasoningEffort string  `json:"reasoningEffort,omitempty"`
+	InputBudget     int     `json:"inputBudget"`
+	OutputBudget    int     `json:"outputBudget"`
+	BillingMode     string  `json:"billingMode,omitempty"`
+	PlanName        string  `json:"planName,omitempty"`
+	PlanPrice       float64 `json:"planPrice,omitempty"`
+	PlanCurrency    string  `json:"planCurrency,omitempty"`
 }
 
 type connectionPreset struct {
@@ -55,11 +59,17 @@ var connectionPresets = []connectionPreset{
 	{"gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini"},
 	{"deepseek", "DeepSeek", "https://api.deepseek.com", "compatible"},
 	{"dashscope", "阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1", "compatible"},
+	{"volcengine", "火山引擎豆包", "https://ark.cn-beijing.volces.com/api/v3", "compatible"},
 	{"moonshot", "Kimi", "https://api.moonshot.cn/v1", "compatible"},
 	{"minimax", "MiniMax", "https://api.minimaxi.com/v1", "compatible"},
 	{"zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "compatible"},
+	{"grok", "xAI Grok", "https://api.x.ai/v1", "compatible"},
+	{"mistral", "Mistral", "https://api.mistral.ai/v1", "compatible"},
 	{"openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "compatible"},
 	{"siliconflow", "硅基流动", "https://api.siliconflow.cn/v1", "compatible"},
+	{"groq", "Groq", "https://api.groq.com/openai/v1", "compatible"},
+	{"together", "Together AI", "https://api.together.xyz/v1", "compatible"},
+	{"oneapi", "OneAPI / NewAPI", "", "compatible"},
 	{"compatible", "OpenAI 兼容服务", "", "compatible"},
 }
 
@@ -208,11 +218,15 @@ func (a *app) modelConnections(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "无法读取模型连接", 500)
 		return
 	}
+	if a.demo && len(profiles) == 0 {
+		profiles = demoProfiles()
+	}
 	jsonReply(w, map[string]any{
 		"profiles": profiles, "presets": connectionPresets,
 		"gatewayExamples": []map[string]string{
 			{"name": "Ollama", "baseUrl": "http://127.0.0.1:11434/v1", "api": "chat", "icon": "ollama"},
 			{"name": "LM Studio", "baseUrl": "http://127.0.0.1:1234/v1", "api": "chat", "icon": "lmstudio"},
+			{"name": "vLLM 本地", "baseUrl": "http://127.0.0.1:8000/v1", "api": "chat", "icon": "generic"},
 			{"name": "Magpie", "baseUrl": magpieDefaultBase(), "api": "chat", "icon": "magpie"},
 			{"name": "CC Switch", "baseUrl": ccSwitchBase, "api": "responses", "icon": "ccswitch"},
 		},
@@ -297,6 +311,28 @@ func (a *app) saveModelConnection(profile modelConnection, apiKey string, clearK
 	profile.Model = strings.TrimSpace(profile.Model)
 	profile.BaseURL = strings.TrimRight(strings.TrimSpace(profile.BaseURL), "/")
 	profile.ReasoningEffort = strings.ToLower(strings.TrimSpace(profile.ReasoningEffort))
+	switch profile.BillingMode {
+	case "payg", "subscription", "free":
+	default:
+		profile.BillingMode = ""
+	}
+	profile.PlanName = strings.TrimSpace(profile.PlanName)
+	if len(profile.PlanName) > 80 {
+		profile.PlanName = profile.PlanName[:80]
+	}
+	if profile.PlanPrice < 0 || profile.PlanPrice > 1_000_000 {
+		profile.PlanPrice = 0
+	}
+	if profile.PlanCurrency != "CNY" && profile.PlanCurrency != "USD" {
+		if profile.PlanPrice > 0 {
+			profile.PlanCurrency = "CNY"
+		} else {
+			profile.PlanCurrency = ""
+		}
+	}
+	if profile.BillingMode != "subscription" {
+		profile.PlanName, profile.PlanPrice, profile.PlanCurrency = "", 0, ""
+	}
 	if profile.Preset != "gateway" {
 		profile.GatewayAPI = ""
 	} else {

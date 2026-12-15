@@ -9,6 +9,8 @@ import { EagleMark } from './eagle';
 import { dateValue } from './date-range';
 import {
  analyzeQuickInput,
+ billingBadgeInfo,
+ billingModeOptions,
  buildDirectoryGroups,
  displayEndpoint,
  emptyProfile,
@@ -22,6 +24,7 @@ import {
  resolveProtocol,
  serviceDisplayName,
  type APIProtocol,
+ type BillingMode,
  type Connections,
  type Profile,
 } from './providers';
@@ -46,9 +49,14 @@ export type { Connections, Preset, Profile } from './providers';
 
 type DiscoveredConnection = { id: string; source: string; profile: Profile };
 const discoverySourceNames: Readonly<Partial<Record<string, string>>> = {
+ ollama: 'Ollama · 本地免费',
+ lmstudio: 'LM Studio · 本地免费',
  magpie: 'Magpie',
  'cc-switch': 'CC Switch',
  'claude-code': 'Claude Code',
+ codex: 'Codex CLI',
+ opencode: 'OpenCode',
+ env: '环境变量',
 };
 type Discovery =
  | { kind: 'loading' }
@@ -411,8 +419,7 @@ export function AutomaticReviewSettings({
  return <form className="settings-box review-guard-panel" onSubmit={save}>
   <div className="review-guard-head">
    <div className="review-guard-title">
-    <h2>自动工作回顾与费用护栏</h2>
-    <p>选择用于后台自动提炼的供应商并设定费用上限，触达上限自动暂停，防止费用失控。</p>
+    <h2>自动回顾与额度</h2>
    </div>
    <span className="provider-status-pill" data-status={statusKind}>
     <span className="provider-status-dot" aria-hidden="true"/>
@@ -444,7 +451,7 @@ export function AutomaticReviewSettings({
      </select>
     </label>
     <p className="review-guard-note">
-     每条会话静默 2 小时后自动提炼，已保存的有效回顾自动复用，仅增量处理新消息。{selected && maxAgeDays === 1 && '「今天」也包含静默期在今天才结束的昨晚会话。'}
+     静默 2 小时增量提炼{selected && maxAgeDays === 1 ? ' · 含昨晚跨日会话' : ''}
     </p>
    </div>
 
@@ -505,9 +512,9 @@ export function AutomaticReviewSettings({
   {status && <p className="inline-note" role="status"><Check size={15}/>{status}</p>}
 
   <div className="review-guard-foot">
-   <span className="review-guard-trust"><Lock size={13} aria-hidden="true"/>API 密钥仅加密保存在本机，仅直连你配置的服务地址。</span>
+   <span className="review-guard-trust"><Lock size={13} aria-hidden="true"/>密钥仅加密存于本机 · 超额自动暂停</span>
    <button type="submit" className="button primary" disabled={busy || saved === undefined || !dirty || !!selected && (!chosen || chosen.disabled || !chosen.ready || !chosen.model)}>
-    {busy ? <EagleMark flying/> : <Save size={15}/>} {selected ? (saved ? '保存回顾与额度设置' : '启用自动回顾') : '保存设置'}
+    {busy ? <EagleMark flying/> : <Save size={15}/>} {selected ? (saved ? '保存设置' : '启用自动回顾') : '保存设置'}
    </button>
   </div>
  </form>;
@@ -610,20 +617,22 @@ function ProviderDirectory({
  title?: string;
 }) {
  const [query, setQuery] = useState('');
+ const [category, setCategory] = useState<'all' | 'local' | 'direct' | 'relay'>('all');
  const inputRef = useRef<HTMLInputElement>(null);
  const groups = useMemo(() => buildDirectoryGroups(connections), [connections]);
  const quickAction = useMemo(() => analyzeQuickInput(query, connections), [query, connections]);
 
  const filteredGroups = useMemo(() => {
+  const scoped = category === 'all' ? groups : groups.filter(group => group.id === category);
   const q = query.trim().toLowerCase();
-  if (!q || quickAction) return groups;
-  return groups
+  if (!q || quickAction) return scoped;
+  return scoped
    .map(group => ({
     ...group,
     choices: group.choices.filter(choice => choice.keywords.toLowerCase().includes(q)),
    }))
    .filter(group => group.choices.length > 0);
- }, [groups, query, quickAction]);
+ }, [groups, category, query, quickAction]);
 
  const customChoice = useMemo(() => {
   const compatible = connections.presets.find(p => p.id === 'compatible');
@@ -666,11 +675,28 @@ function ProviderDirectory({
    </button>
   </div>}
 
+  <div className="provider-directory-tabs" role="group" aria-label="按生态分类筛选">
+   {([
+    { id: 'all', label: `全部 (${groups.reduce((s, g) => s + g.choices.length, 0)})` },
+    { id: 'local', label: '本机免费' },
+    { id: 'direct', label: '官方厂商' },
+    { id: 'relay', label: '聚合与中转' },
+   ] as const).map(tab => (
+    <button
+     key={tab.id}
+     type="button"
+     className={`provider-cat-tab is-${tab.id}`}
+     aria-pressed={category === tab.id}
+     onClick={() => setCategory(tab.id)}
+    >{tab.label}</button>
+   ))}
+  </div>
+
   {filteredGroups.length > 0 ? <div className="provider-directory-groups">
    {filteredGroups.map(group => <div key={group.id} className="provider-dir-group">
     <div className="provider-dir-group-head">
      <h4>{group.name}</h4>
-     <span>{group.hint}</span>
+     <span>{group.choices.length}</span>
     </div>
     <div className="provider-dir-grid">
      {group.choices.map(choice => {
@@ -683,12 +709,12 @@ function ProviderDirectory({
       >
        <ConnectionIcon id={resolveIcon(choice.profile)} size={18}/>
        <span className="provider-dir-name">{choice.profile.name}</span>
-       {configured && <span className="provider-configured-dot" title="已启用同类供应商" aria-label="已配置"/>}
+       {configured && <span className="provider-configured-dot" title="已接入" aria-label="已配置"/>}
       </button>;
      })}
     </div>
    </div>)}
-  </div> : <p className="provider-empty-inline">没有匹配的内置供应商，可直接点击「自定义供应商」接入任意兼容接口。</p>}
+  </div> : <p className="provider-empty-inline">没有匹配的供应商，可直接点击「自定义供应商」接入任意兼容接口。</p>}
  </section>;
 }
 
@@ -1063,6 +1089,40 @@ export function ModelSettings({
       />}
 
       <div className="provider-field-block">
+       <span className="provider-field-label">计费与接入模式</span>
+       <div className="provider-protocol-bar" role="group" aria-label="计费与接入模式">
+        {billingModeOptions.map(option => {
+         const activeMode: BillingMode = draft.billingMode || (draft.preset === 'gateway' && /:(11434|1234)\b/.test(draft.baseUrl) ? 'free' : 'payg');
+         return <button
+          key={option.id}
+          type="button"
+          aria-pressed={activeMode === option.id}
+          onClick={() => { setDraft({ ...draft, billingMode: option.id }); clearFeedback(); }}
+         >{option.label}</button>;
+        })}
+       </div>
+       {draft.billingMode === 'subscription' && <div className="provider-plan-row">
+        <label>
+         <span>套餐名称</span>
+         <input value={draft.planName ?? ''} placeholder="如包月套餐 / 中转月卡" onChange={e => setDraft({ ...draft, planName: e.target.value })}/>
+        </label>
+        <label>
+         <span>月费参考（可选）</span>
+         <div className="budget-input-group">
+          <select aria-label="套餐币种" value={draft.planCurrency ?? 'CNY'} onChange={e => setDraft({ ...draft, planCurrency: e.target.value as 'CNY' | 'USD' })}>
+           <option value="CNY">¥ CNY</option>
+           <option value="USD">$ USD</option>
+          </select>
+          <input type="number" min="0" max="1000000" step="1" placeholder="0" value={draft.planPrice ? String(draft.planPrice) : ''} onChange={e => setDraft({ ...draft, planPrice: e.target.value ? Number(e.target.value) : 0 })}/>
+         </div>
+        </label>
+       </div>}
+       <p className="provider-hint">
+        {billingModeOptions.find(opt => opt.id === (draft.billingMode || 'payg'))?.hint}
+       </p>
+      </div>
+
+      <div className="provider-field-block">
        <span className="provider-field-label">思考等级（Reasoning Effort）</span>
        <div className="provider-protocol-bar" role="group" aria-label="模型思考等级">
         {reasoningOptions.map(option => <button
@@ -1120,7 +1180,7 @@ export function ModelSettings({
   <header className="provider-section-head">
    <div>
     <h1 id="providers-heading">供应商</h1>
-    <p>接入本机免费网关、官方模型厂商或中转站，统一供自动回顾、会话提炼与工作报告使用。</p>
+    <p>管理本机网关与模型接口。</p>
    </div>
    <div className="provider-section-stats">
     {savedProfiles.length > 0 && <span className="provider-summary-pill">
@@ -1160,8 +1220,8 @@ export function ModelSettings({
     <div className="provider-discovery-copy">
      <span className="provider-discovery-icon" aria-hidden="true"><Sparkles size={15}/></span>
      <div>
-      <strong>检测到本机已有 {discoveredItems.length} 项可用模型配置</strong>
-      <p>来自 {[...new Set(discoveredItems.map(item => discoverySourceNames[item.source] ?? item.source))].join('、')}，无需手动复制密钥即可一键导入。</p>
+      <strong>发现 {discoveredItems.length} 项本机配置</strong>
+      <p>{[...new Set(discoveredItems.map(item => discoverySourceNames[item.source] ?? item.source))].join(' · ')}</p>
      </div>
     </div>
     <div className="provider-discovery-actions">
@@ -1229,35 +1289,25 @@ export function ModelSettings({
     </div>
    </div>}
 
-   {visibleActive.length > 0 ? <div className="provider-roster" role="list" aria-label="已启用的供应商">
+   {visibleActive.length > 0 ? <div className="provider-card-grid" role="list" aria-label="已启用的供应商">
     {visibleActive.map(profile => {
      const state = providerStatus(profile);
+     const billing = billingBadgeInfo(profile);
      const isDefaultReview = reviewConnectionId !== '' && reviewConnectionId === profile.id;
      const isToggling = pending === 'toggle' && togglingId === profile.id;
-     return <div key={profile.id} className="provider-row" role="listitem">
-      <button type="button" className="provider-row-main" disabled={!!pending} onClick={() => openEditor(profile)}>
-       <ConnectionIcon id={resolveIcon(profile)} size={20}/>
-       <span className="provider-row-copy">
-        <span className="provider-row-title">
-         <strong>{profile.name}</strong>
-         <span className="provider-tag">{providerCategoryLabel(profile)}</span>
-         {reasoningBadgeLabel(profile.reasoningEffort) && <span className="provider-tag">{reasoningBadgeLabel(profile.reasoningEffort)}</span>}
-         {isDefaultReview && <span className="provider-tag is-accent">默认回顾</span>}
+     return <article key={profile.id} className={`provider-card is-${billing.kind}${isDefaultReview ? ' is-default' : ''}`} role="listitem">
+      <div className="provider-card-top">
+       <button type="button" className="provider-card-identity" disabled={!!pending} onClick={() => openEditor(profile)}>
+        <ConnectionIcon id={resolveIcon(profile)} size={21}/>
+        <span className="provider-card-name-wrap">
+         <strong title={profile.name}>{profile.name}</strong>
+         <span className="provider-card-badges">
+          <span className={`provider-billing-pill is-${billing.kind}`}>{billing.label}</span>
+          {isDefaultReview && <span className="provider-tag is-accent">默认回顾</span>}
+          {reasoningBadgeLabel(profile.reasoningEffort) && <span className="provider-tag">{reasoningBadgeLabel(profile.reasoningEffort)}</span>}
+         </span>
         </span>
-        <small className="provider-row-sub">
-         <span>{displayEndpoint(profile.baseUrl)}</span>
-         <span>·</span>
-         <span>{profile.model || '未设置默认模型'}</span>
-         <span>·</span>
-         <span>{protocolLabels[resolveProtocol(profile)]}</span>
-        </small>
-       </span>
-      </button>
-      <div className="provider-row-right">
-       <span className="provider-status-pill" data-status={state.kind}>
-        <span className="provider-status-dot" aria-hidden="true"/>
-        <span>{state.label}</span>
-       </span>
+       </button>
        <button
         type="button"
         role="switch"
@@ -1270,11 +1320,23 @@ export function ModelSettings({
        >
         {isToggling && <span className="visually-hidden">正在更新</span>}
        </button>
-       <button type="button" className="icon-button provider-row-chevron" aria-label={`配置 ${profile.name}`} disabled={!!pending} onClick={() => openEditor(profile)}>
-        <ChevronRight size={16}/>
+      </div>
+
+      <button type="button" className="provider-card-meta" disabled={!!pending} onClick={() => openEditor(profile)}>
+       <div><span>模型</span><strong title={profile.model || '未设置'}>{profile.model || '未设置默认模型'}</strong></div>
+       <div><span>接口</span><code title={profile.baseUrl}>{displayEndpoint(profile.baseUrl)} · {protocolLabels[resolveProtocol(profile)]}</code></div>
+      </button>
+
+      <div className="provider-card-foot">
+       <span className="provider-status-pill" data-status={state.kind}>
+        <span className="provider-status-dot" aria-hidden="true"/>
+        <span>{state.label}</span>
+       </span>
+       <button type="button" className="button text-button provider-card-edit" disabled={!!pending} onClick={() => openEditor(profile)}>
+        配置 <ChevronRight size={14}/>
        </button>
       </div>
-     </div>;
+     </article>;
     })}
    </div> : rosterQuery && visibleDisabled.length === 0 ? <div className="empty provider-empty-card">
     <h3>没有匹配的供应商</h3>
