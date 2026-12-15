@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf16"
@@ -24,6 +25,98 @@ type Environment struct {
 	Home               string `json:"home,omitempty"`
 	State              string `json:"state"`
 	LastSuccessfulScan string `json:"lastSuccessfulScan,omitempty"`
+}
+
+var wslCache struct {
+	sync.Mutex
+	homes map[string]string
+	names map[string]string
+}
+
+func cachedWSLHome(distro string) (string, bool) {
+	key := strings.ToLower(strings.TrimSpace(distro))
+	if key == "" {
+		return "", false
+	}
+	wslCache.Lock()
+	dir := wslCache.homes[key]
+	wslCache.Unlock()
+	if dir == "" {
+		return "", false
+	}
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		return dir, true
+	}
+	return "", false
+}
+
+func rememberWSLHome(distro, dir string) {
+	key := strings.ToLower(strings.TrimSpace(distro))
+	if key == "" || dir == "" {
+		return
+	}
+	wslCache.Lock()
+	if wslCache.homes == nil {
+		wslCache.homes = make(map[string]string)
+		wslCache.names = make(map[string]string)
+	}
+	wslCache.homes[key] = dir
+	wslCache.names[key] = distro
+	wslCache.Unlock()
+}
+
+func cachedWSLEnvironments() []Environment {
+	wslCache.Lock()
+	snapshot := make(map[string]string, len(wslCache.homes))
+	names := make(map[string]string, len(wslCache.names))
+	for k, v := range wslCache.homes {
+		snapshot[k] = v
+		names[k] = wslCache.names[k]
+	}
+	wslCache.Unlock()
+	var envs []Environment
+	for k, dir := range snapshot {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			envs = append(envs, Environment{Platform: "wsl", WSL: names[k], Home: dir, State: "scanned"})
+		}
+	}
+	return envs
+}
+
+func wslFallbackHomeFromRoot(homeRoot, preferredUser string) string {
+	entries, err := os.ReadDir(homeRoot)
+	if err != nil {
+		return ""
+	}
+	var candidates []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == "" || strings.HasPrefix(name, ".") || name == "lost+found" {
+			continue
+		}
+		if preferredUser != "" && strings.EqualFold(name, preferredUser) {
+			return filepath.Join(homeRoot, name)
+		}
+		candidates = append(candidates, name)
+	}
+	if len(candidates) == 1 {
+		return filepath.Join(homeRoot, candidates[0])
+	}
+	return ""
+}
+
+func wslFallbackHome(distro string) string {
+	preferred := strings.TrimSpace(os.Getenv("USERNAME"))
+	for _, host := range []string{`\\wsl.localhost\`, `\\wsl$\`} {
+		homeRoot := filepath.Join(host+distro, "home")
+		if dir := wslFallbackHomeFromRoot(homeRoot, preferred); dir != "" {
+			return dir
+		}
+	}
+	return ""
 }
 
 func wslEnvironments() []Environment {
@@ -47,6 +140,9 @@ func wslEnvironments() []Environment {
 	if listErr != nil && runErr != nil {
 		if local != "" {
 			return nil
+		}
+		if cached := cachedWSLEnvironments(); len(cached) > 0 {
+			return cached
 		}
 		return []Environment{{Platform: "wsl", State: "unavailable"}}
 	}
@@ -78,27 +174,33 @@ func wslEnvironments() []Environment {
 }
 
 func wslEnvironment(distro string) Environment {
+	if dir, ok := cachedWSLHome(distro); ok {
+		return Environment{Platform: "wsl", WSL: distro, Home: dir, State: "scanned"}
+	}
 	result := Environment{Platform: "wsl", WSL: distro, State: "unavailable"}
 	out, err := environmentCommand("wsl.exe", "--distribution", distro, "--exec", "/bin/sh", "-c", `printf '%s' "$HOME"`)
-	if err != nil {
-		return result
-	}
-	home := strings.TrimRight(string(out), "\r\n")
-	if !path.IsAbs(home) || home == "/" || path.Clean(home) != home || strings.ContainsAny(home, `\:`) || strings.IndexFunc(home, unicode.IsControl) >= 0 {
-		return result
-	}
-	for _, host := range []string{`\\wsl.localhost\`, `\\wsl$\`} {
-		dir := filepath.Join(host+distro, filepath.FromSlash(strings.TrimPrefix(home, "/")))
-		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			result.Home, result.State = dir, "scanned"
-			break
+	if err == nil {
+		home := strings.TrimRight(string(out), "\r\n")
+		if path.IsAbs(home) && home != "/" && path.Clean(home) == home && !strings.ContainsAny(home, `\:`) && strings.IndexFunc(home, unicode.IsControl) < 0 {
+			for _, host := range []string{`\\wsl.localhost\`, `\\wsl$\`} {
+				dir := filepath.Join(host+distro, filepath.FromSlash(strings.TrimPrefix(home, "/")))
+				if info, err := os.Stat(dir); err == nil && info.IsDir() {
+					rememberWSLHome(distro, dir)
+					result.Home, result.State = dir, "scanned"
+					return result
+				}
+			}
 		}
+	}
+	if dir := wslFallbackHome(distro); dir != "" {
+		rememberWSLHome(distro, dir)
+		result.Home, result.State = dir, "scanned"
 	}
 	return result
 }
 
 func environmentCommand(name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, name, args...)
 	configureEnvironmentCommand(command)

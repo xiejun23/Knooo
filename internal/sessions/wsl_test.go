@@ -120,3 +120,71 @@ esac`)
 		t.Fatalf("partial discovery returned %d sources, %d warnings, environments %+v", len(sources), len(warnings), report.Environments)
 	}
 }
+
+func TestWSLCachedHomeAndFallback(t *testing.T) {
+	homeRoot := t.TempDir()
+	userDir := filepath.Join(homeRoot, "xebron")
+	if err := os.Mkdir(userDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(homeRoot, "lost+found"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := wslFallbackHomeFromRoot(homeRoot, ""); got != userDir {
+		t.Fatalf("fallback single user = %q, want %q", got, userDir)
+	}
+	secondDir := filepath.Join(homeRoot, "other")
+	if err := os.Mkdir(secondDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := wslFallbackHomeFromRoot(homeRoot, "XEBRON"); got != userDir {
+		t.Fatalf("fallback preferred user = %q, want %q", got, userDir)
+	}
+	if got := wslFallbackHomeFromRoot(homeRoot, ""); got != "" {
+		t.Fatalf("fallback ambiguous without preferred = %q, want empty", got)
+	}
+
+	rememberWSLHome("Test-Ubuntu-Cache", userDir)
+	defer func() {
+		wslCache.Lock()
+		delete(wslCache.homes, "test-ubuntu-cache")
+		delete(wslCache.names, "test-ubuntu-cache")
+		wslCache.Unlock()
+	}()
+	if got, ok := cachedWSLHome("test-ubuntu-cache"); !ok || got != userDir {
+		t.Fatalf("cachedWSLHome = (%q, %v), want (%q, true)", got, ok, userDir)
+	}
+}
+
+func TestPreserveUnavailableCachedSessions(t *testing.T) {
+	src := source{agent: "codex", path: `\\wsl.localhost\Ubuntu\home\xebron\.codex\sessions\a.jsonl`}
+	cached := &cachedFile{
+		parsed: candidate{
+			session: Session{ID: "codex:wsl-1", Agent: "codex", Platform: "wsl", WSL: "Ubuntu", Title: "WSL Session"},
+		},
+		messageRevision: "rev-1",
+	}
+	previous := map[source]*cachedFile{src: cached}
+	files := map[source]*cachedFile{}
+	byID := map[string]candidate{}
+	report := ScanReport{
+		Environments:     []Environment{{Platform: "wsl", WSL: "Ubuntu", State: "unavailable"}},
+		MessageRevisions: map[string]string{},
+	}
+	preserveUnavailableCachedSessions(previous, files, byID, &report)
+	if len(files) != 1 || byID["codex:wsl-1"].session.Title != "WSL Session" || report.MessageRevisions["codex:wsl-1"] != "rev-1" {
+		t.Fatalf("expected unavailable WSL session to be preserved, got files=%d byID=%+v revs=%+v", len(files), byID, report.MessageRevisions)
+	}
+
+	// Stopped distro should NOT preserve sessions.
+	files2 := map[source]*cachedFile{}
+	byID2 := map[string]candidate{}
+	report2 := ScanReport{
+		Environments:     []Environment{{Platform: "wsl", WSL: "Ubuntu", State: "stopped"}},
+		MessageRevisions: map[string]string{},
+	}
+	preserveUnavailableCachedSessions(previous, files2, byID2, &report2)
+	if len(files2) != 0 || len(byID2) != 0 {
+		t.Fatalf("stopped WSL distro should not preserve sessions, got %d / %d", len(files2), len(byID2))
+	}
+}
