@@ -494,13 +494,11 @@ function App() {
       <div><div className="date-line"><CalendarDays size={15}/>{formatDay(new Date())}</div><h1>工作回顾</h1><p>按项目查看各次会话处理了哪些问题、采取了什么做法，以及结果如何。</p></div>
       <div className="intro-actions">
        {refreshAction}
-       {about?.demo !== true && review && !review.connectionId && (
-        <button type="button" className="button secondary ai-guide-cta" onClick={()=>setGuideDrawerOpen(true)}>
-         <span className="ai-guide-dot" aria-hidden="true"/>
-         <span>了解 AI 自动回顾</span>
-         <ArrowUpRight size={14} className="ai-guide-arrow" aria-hidden="true"/>
-        </button>
-       )}
+       <button type="button" className="button secondary ai-guide-cta" onClick={()=>setGuideDrawerOpen(true)}>
+        <span className="ai-guide-dot" aria-hidden="true"/>
+        <span>了解 AI 自动回顾</span>
+        <ArrowUpRight size={14} className="ai-guide-arrow" aria-hidden="true"/>
+       </button>
       </div>
      </div>
      <div className="review-controls"><ReviewDates range={reviewRange} onChange={next=>{setAutoRangeNotice(null);setReviewRange(next);}}/><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/></div>
@@ -744,8 +742,8 @@ function ReviewSessionBlock({entry,collapsed,onToggle,focusedMode,statusFilter,s
 
 type DiscoveredHint = { id: string; source: string; profile: { name: string; model?: string; preset?: string } };
 
-function LocalModeGuide({open,onClose,totalLocalSessions,visibleCount,onBrowse,onSettings}:{
- open:boolean;onClose:()=>void;
+function LocalModeGuide({open,onClose,aiEnabled,totalLocalSessions,visibleCount,onBrowse,onSettings}:{
+ open:boolean;onClose:()=>void;aiEnabled:boolean;
  totalLocalSessions:number;visibleCount:number;
  onBrowse:()=>void;onSettings:()=>void;
 }) {
@@ -812,16 +810,16 @@ function LocalModeGuide({open,onClose,totalLocalSessions,visibleCount,onBrowse,o
     </div>
 
     <section className="guide-mode-compare" aria-label="模式说明">
-     <div className="guide-mode-card is-active">
+     <div className={`guide-mode-card${aiEnabled ? '' : ' is-active'}`}>
       <div className="guide-mode-card-head">
-       <strong>本地模式（当前）</strong>
+       <strong>{aiEnabled ? '本地模式' : '本地模式（当前）'}</strong>
        <span>零费用</span>
       </div>
       <p>自动扫描并按项目聚合本机 Agent 会话{totalLocalSessions > 0 ? `（已发现 ${totalLocalSessions} 条${visibleCount > 0 ? `，当前范围 ${visibleCount} 条` : ''}）` : ''}，支持原文阅读与毫秒级全文搜索。</p>
      </div>
-     <div className="guide-mode-card">
+     <div className={`guide-mode-card${aiEnabled ? ' is-active' : ''}`}>
       <div className="guide-mode-card-head">
-       <strong>AI 自动回顾（可选）</strong>
+       <strong>{aiEnabled ? 'AI 自动回顾（当前）' : 'AI 自动回顾（可选）'}</strong>
        <span>可设额度上限</span>
       </div>
       <p>自动把零散对话沉淀为「问题 / 做法 / 结果」卡片，支持一键存知识库与生成日报、周报；触达每日或每月上限时自动暂停。</p>
@@ -850,9 +848,9 @@ function LocalModeGuide({open,onClose,totalLocalSessions,visibleCount,onBrowse,o
    </div>
 
    <footer className="guide-drawer-foot">
-    <button type="button" className="button primary" onClick={() => { onClose(); onSettings(); }}>配置模型与费用额度 <ArrowRight size={15}/></button>
+    <button type="button" className="button primary" onClick={() => { onClose(); onSettings(); }}>{aiEnabled ? '管理模型与费用额度' : '配置模型与费用额度'} <ArrowRight size={15}/></button>
     <button type="button" className="button secondary" onClick={() => { onClose(); onBrowse(); }}>浏览全部会话</button>
-    <button type="button" className="button text-button" onClick={onClose}>继续使用本地模式</button>
+    <button type="button" className="button text-button" onClick={onClose}>{aiEnabled ? '知道了' : '继续使用本地模式'}</button>
    </footer>
   </aside>
  </div>;
@@ -956,7 +954,7 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,totalLocalSes
  const unavailableEnvs = (coverage?.environments ?? []).filter(env => env.state === 'unavailable');
 
  return <>
-  {localOnly && <LocalModeGuide open={guideOpen} onClose={onCloseGuide} totalLocalSessions={totalLocalSessions} visibleCount={visible.length} onBrowse={onBrowse} onSettings={onSettings}/>}
+  <LocalModeGuide open={guideOpen} onClose={onCloseGuide} aiEnabled={!localOnly} totalLocalSessions={totalLocalSessions} visibleCount={visible.length} onBrowse={onBrowse} onSettings={onSettings}/>
   {unavailableEnvs.length > 0 && <div className="auto-range-banner is-warning" role="status">
    <span>{unavailableEnvs.map(locationLabel).join('、')} 暂未响应，当前保留上次已扫描的会话。</span>
    <button type="button" className="button text-button" disabled={scanning} onClick={onRefresh}><RefreshCw size={13}/> 重试扫描</button>
