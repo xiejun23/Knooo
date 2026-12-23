@@ -1,23 +1,25 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
-import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChartNoAxesColumnIncreasing, CalendarDays, Check, Cpu, History, Settings, ChevronDown, ChevronRight, CircleHelp, Copy, FileStack, FileText, Folder, FolderGit2, LayoutList, ListChecks, ListTree, MessagesSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Pin, Plus, RefreshCw, ScanText, Search, SlidersHorizontal, SquareTerminal, Trash2, X } from 'lucide-react';
-import { ModelPicker, SettingsWorkspace, type Connections, type Profile } from './models';
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
+import { BrainCircuit, Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, ChartNoAxesColumnIncreasing, Check, Cpu, History, Settings2, Settings, ChevronDown, ChevronRight, CircleHelp, Copy, FileStack, FileText, Folder, FolderGit2, LayoutList, ListChecks, ListTree, MessagesSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Pin, Plus, RefreshCw, ScanText, Search, SlidersHorizontal, SquareTerminal, Trash2, X } from 'lucide-react';
+import { ModelPicker, ReviewSettingsDialog, SettingsWorkspace, type Connections, type Profile } from './models';
 import { PanelGrip } from './panels';
 import { Pagination } from './pagination';
-import { AgentBadge, AgentPicker, agentKey, agentName, agentQuery, countAgents, type AgentSource } from './agents';
+import { AgentBadge, AgentPicker, sourceKey, agentKey, agentName, agentQuery, groupAgents, type AgentGroups, type AgentSource } from './agents';
 import { displayPath, displayScanWarning, homeRelativePath, locationKey, locationLabel, type Location } from './paths';
 import { EagleLoading, EagleMark } from './eagle';
 import { AboutContent, UpdateButton, type About, type Update, type UpdateActivity } from './about';
 import { DateRangePicker, ReviewDropdown, dateValue, dayStart, rangeLabel, type DateInterval } from './date-range';
+import { ReviewDates, ReviewProjectPicker, ReviewTitle, projectKey, projectOrigin, reviewWindow, type ProjectSource, type ReviewRange } from './review-controls';
 import { PlatformLogs } from './logs';
-import { UsageDashboard } from './usage';
-import { BudgetHealthRing, type UsageBudget } from './budget-ring';
+import { BudgetHealthRing, type UsageBudgets } from './budget-ring';
 import { ReportEntry, ReportHistory, type HistoryReport } from './report-history';
 import { ReportDocument, type WorkReport } from './report-document';
 
-type Page = 'review' | 'search' | 'sessions' | 'notes' | 'reports' | 'logs' | 'usage' | 'settings' | 'about';
+const ObserverDashboard = lazy(() => import('./observer').then(m => ({default: m.ObserverDashboard})));
+const UsageDashboard = lazy(() => import('./usage').then(m => ({default: m.UsageDashboard})));
+
+type Page = 'review' | 'observer' | 'search' | 'sessions' | 'notes' | 'reports' | 'logs' | 'usage' | 'settings' | 'about';
 type Session = AgentSource & { id: string; project: string; projectPath: string; platform:string; wsl?:string; sourceRoot:string; title: string; cwd: string; path: string; start: string; updated: string; parentId?: string; archived?:boolean; count: number; messages?: Message[] };
 type Message = { id: string; role: string; text: string; timestamp: string; line: number };
-type ProjectSource = Location & {project:string;projectPath:string};
 type Topic = { title: string; problem: string; approach?:string; outcome: string; status: string; lesson: string; exercise: string; evidence: string[]; evidenceVersions?:Record<string,string>; evidenceStale?:boolean };
 type ReviewEntry = { session:Session; state:'ready'|'queued'|'running'|'cooldown'|'skipped'|'error'|'disabled'; topics?:Topic[]; autoReviewAt?:string };
 type RetryReview = (id:string, incremental:boolean)=>Promise<void>;
@@ -29,7 +31,7 @@ type Match = { sessionId: string; messageId: string; snippet: string; evidenceVe
 type Hit = AgentSource & { sessionId: string; project: string; topic: Topic; matches: Match[]; moreMatches?:string[] };
 type SearchPage = { hits:Hit[]; page:number; pageSize:number; total:number };
 type SearchMatchPage = { matches:Match[]; hasMore:boolean };
-type Note = { id: number; sessionId: string; topic: Topic };
+type Note = { id: number; sessionId: string; topic: Topic; source?: 'agent'; agent?: string; project?: string; updated?: string };
 type ReaderFocus = {id:string;anchor?:string;tab:'topic'|'raw';evidenceVersion?:string};
 type OpenSession = (id:string,anchor?:string,tab?:ReaderFocus['tab'],evidenceVersion?:string)=>void;
 type ScanEnvironment = Location & { home?:string; state:string; lastSuccessfulScan?:string };
@@ -48,7 +50,7 @@ const token = sessionStorage.getItem('knooo-launch') ?? '';
 const nativeTitleBar = new URLSearchParams(location.search).get('desktop') === '1';
 
 const nav = [
- { id: 'review', label: '工作回顾', icon: LayoutList }, { id: 'search', label: '搜索', icon: Search },
+ { id: 'review', label: '工作回顾', icon: LayoutList }, { id:'observer', label:'AI 记忆', icon:BrainCircuit }, { id: 'search', label: '搜索', icon: Search },
  { id: 'sessions', label: '会话', icon: MessagesSquare }, { id: 'notes', label: '知识库', icon: BookOpen },
  { id: 'reports', label: '工作报告', icon: FileStack }, { id: 'logs', label: '平台日志', icon: ListTree },
  { id: 'usage', label: '用量', icon: ChartNoAxesColumnIncreasing }, { id: 'settings', label: '本机设置', icon: SlidersHorizontal },
@@ -61,10 +63,7 @@ function savedWidth(key:string, fallback:number, bounds:{min:number;max:number})
  const saved = Number(localStorage.getItem(key));
  return saved ? Math.max(bounds.min,Math.min(bounds.max,saved)) : fallback;
 }
-const ranges = [{value:1,label:'今天'},{value:3,label:'近 3 天'},{value:7,label:'近 7 天'},{value:30,label:'近 30 天'}] as const;
-type ReviewRange = typeof ranges[number]['value'] | DateInterval;
 const formatTime = (time: string) => time && new Date(time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-const formatDay = (date: Date) => new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' }).format(date);
 const historyDate = new Intl.DateTimeFormat('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit' });
 const historyTime = (value:string) => value ? `${historyDate.format(new Date(value))} ${formatTime(value)}` : '';
 const topicStatus: Record<string,string> = {verified:'已验证',resolved:'已解决',open:'待处理',observed:'已观察'};
@@ -128,13 +127,10 @@ function readWindowPin(response: unknown) {
 function Empty({ icon, title, children }: {icon: ReactNode; title: string; children: ReactNode}) { return <div className="empty"><span className="empty-icon">{icon}</span><h3>{title}</h3>{children}</div>; }
 function ProjectIcon() { return <span className="project-icon"><FolderGit2 size={18}/></span>; }
 
-const projectKey = (source:ProjectSource) => JSON.stringify([locationKey(source),displayPath(source.projectPath)]);
-const projectOrigin = (session:Session) => `${locationLabel(session)}${session.projectPath ? ` · ${displayPath(session.projectPath)}` : ''}`;
-
 function App() {
  const [page, setPage] = useState<Page>(() => {
   const view = new URLSearchParams(location.search).get('view');
-  return view === 'sessions' || view === 'usage' ? view : 'review';
+  return view === 'observer' || view === 'sessions' || view === 'usage' ? view : 'review';
  });
  const [settingsOpen,setSettingsOpen] = useState(false);
  const [settingsSection,setSettingsSection] = useState<'providers'|'system'>('providers');
@@ -156,8 +152,10 @@ function App() {
  const [review, setReview] = useState<Review>();
  const [reviewTick, setReviewTick] = useState(0);
  const [guideDrawerOpen, setGuideDrawerOpen] = useState(false);
- const [budget, setBudget] = useState<UsageBudget>();
+ const [reviewConfigOpen,setReviewConfigOpen]=useState(false);
+ const [budget, setBudget] = useState<UsageBudgets>();
  const [budgetTick, setBudgetTick] = useState(0);
+ const budgetReadAt=useRef(0);
  const [project, setProject] = useState('');
  const [storedAgents, setAgents] = useState<string[]>([]);
  const [query, setQuery] = useState('');
@@ -234,7 +232,7 @@ function App() {
  const displayRight = Math.min(rightWidth,maxRight);
  const profile = connections.profiles.find(item=>item.id===profileId);
  const activeSessions = useMemo(()=>listing.sessions.filter(s=>!s.archived),[listing.sessions]);
- const activeAgents = useMemo(()=>countAgents(activeSessions),[activeSessions]);
+ const activeAgents = useMemo(()=>groupAgents(activeSessions),[activeSessions]);
  const selectedAgents = useMemo(()=>storedAgents.filter(agent=>activeAgents.has(agent)),[storedAgents,activeAgents]);
  const projects = useMemo(() => [...new Map(activeSessions.filter(s=>s.projectPath).map(s => [projectKey(s),s])).entries()].sort((a,b)=>a[1].project.localeCompare(b[1].project)), [activeSessions]);
  const selectedProject = projects.find(([key])=>key===project)?.[1];
@@ -277,7 +275,12 @@ function App() {
  async function loadConnections() {
   const next = await api<Connections>('connections');
   setConnections(next);
-  if (profileId && !next.profiles.some(item=>item.id===profileId && !item.disabled)) selectProfile('');
+  if (profileId) {
+   const updated = next.profiles.find(item => item.id === profileId && !item.disabled);
+   if (!updated) selectProfile('');
+   else if (model === profile?.model || (profile?.selectedModels?.some(item => item.id === model) &&
+    !updated.selectedModels?.some(item => item.id === model))) setModel(updated.model);
+  }
  }
  useEffect(()=>{
   const resize = ()=>setViewport(window.innerWidth);
@@ -311,10 +314,7 @@ function App() {
   async function poll() {
    let delay = 60000;
    try {
-    const from = typeof reviewRange==='number' ? dayStart(1-reviewRange) : new Date(`${reviewRange.from}T00:00:00`);
-    const to = typeof reviewRange==='number' ? dayStart() : new Date(`${reviewRange.to}T00:00:00`);
-    to.setDate(to.getDate()+1);
-    const args = agentQuery({from:from.toISOString(),to:to.toISOString()},selectedAgents);
+    const args = agentQuery(reviewWindow(reviewRange),selectedAgents);
     const next = await api<Review>(`reviews?${args}`,undefined,controller.signal);
     if (!controller.signal.aborted) {
      setReview(next);
@@ -358,13 +358,14 @@ function App() {
   }
  },[about?.demo,loadingListing,listing.sessions,reviewRange]);
 
+ const reviewActive=useMemo(()=>review?.entries.some(entry=>entry.state==='running'||entry.state==='queued'),[review]);
  useEffect(()=>{
   const controller = new AbortController();
-  api<UsageBudget>('usage/budget', undefined, controller.signal).then(value=>{
-   if (!controller.signal.aborted) setBudget(value);
-  }).catch(()=>{});
+  api<UsageBudgets>('usage/budget?purpose=both', undefined, controller.signal).then(value=>{
+   if (!controller.signal.aborted) {budgetReadAt.current=Date.now();setBudget(value);}
+  }).catch(()=>{if(!controller.signal.aborted)setBudget(undefined);});
   return ()=>controller.abort();
- },[page,reviewTick,budgetTick,connections]);
+ },[page,reviewTick,budgetTick,connections,reviewActive,review?.error]);
 
  useEffect(() => {
   loadConnections().catch(fail).finally(()=>setLoadingConnections(false));
@@ -441,7 +442,7 @@ function App() {
   navigate('search');
  }
  function search(e:FormEvent) { e.preventDefault(); startSearch(query); }
- const filter = <div className="filters"><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/><label className="select"><Folder size={16}/><select aria-label="项目" title={selectedProject ? projectOrigin(selectedProject) : '全部项目'} value={selectedProject ? project : ''} onChange={e=>setProject(e.target.value)}><option value="">全部项目</option>{projects.map(([key,session])=><option key={key} value={key}>{session.project} · {projectOrigin(session)}</option>)}</select><ChevronDown size={13}/></label></div>;
+ const filter = <div className="filters"><AgentPicker groups={activeAgents} selected={selectedAgents} onChange={setAgents}/><label className="select"><Folder size={16}/><select aria-label="项目" title={selectedProject ? projectOrigin(selectedProject) : '全部项目'} value={selectedProject ? project : ''} onChange={e=>setProject(e.target.value)}><option value="">全部项目</option>{projects.map(([key,session])=><option key={key} value={key}>{session.project} · {projectOrigin(session)}</option>)}</select><ChevronDown size={13}/></label></div>;
  const scanning = refreshing || loadingListing;
  const scanActive = scanning && about?.demo !== true;
  const refreshAction = about?.demo ? undefined : <button className="button secondary" disabled={scanning} onClick={()=>void refresh()}><RefreshCw size={16}/> 刷新会话</button>;
@@ -456,8 +457,8 @@ function App() {
     <span className="brand-wordmark" aria-hidden="true"><span>K</span><span>n</span><span>o</span><span>o</span><span>o</span></span>
    </button>}
    <div className="rail-navigation">
-    <nav className="nav-group" aria-label="工作台">{nav.slice(0,5).map(({id,label,icon:Icon})=><button key={id} className={`nav-item ${page===id ? 'active' : ''}`} title={label} aria-label={label} aria-current={page===id ? 'page' : undefined} onClick={()=>navigate(id)}><Icon size={18} strokeWidth={1.75}/><span>{label}</span></button>)}</nav>
-    <nav className="nav-group system" aria-label="应用">{nav.slice(5).map(({id,label,icon:Icon})=>id==='settings'
+    <nav className="nav-group" aria-label="工作台">{nav.slice(0,6).map(({id,label,icon:Icon})=><button key={id} className={`nav-item ${page===id ? 'active' : ''}`} title={label} aria-label={label} aria-current={page===id ? 'page' : undefined} onClick={()=>navigate(id)}><Icon size={18} strokeWidth={1.75}/><span>{label}</span></button>)}</nav>
+    <nav className="nav-group system" aria-label="应用">{nav.slice(6).map(({id,label,icon:Icon})=>id==='settings'
      ? <div key={id}><button className="nav-item" title={label} aria-label={label} aria-controls="settings-menu" aria-expanded={settingsOpen} onClick={()=>setSettingsOpen(!settingsOpen)}><Icon size={18}/><span>{label}</span><span className="nav-chevron">{settingsOpen ? <ChevronDown size={14}/> : <ChevronRight size={14}/>}</span></button>
       <div id="settings-menu" hidden={!settingsOpen}>{([{id:'providers',label:'供应商',icon:Cpu},{id:'system',label:'系统设置',icon:Settings}] as const).map(item=><button key={item.id} title={item.label} aria-label={item.label} aria-current={page==='settings' && settingsSection===item.id ? 'page' : undefined} className={`nav-item nav-child ${page==='settings' && settingsSection===item.id ? 'active' : ''}`} onClick={()=>openSettings(item.id)}><item.icon size={16}/><span>{item.label}</span></button>)}</div></div>
      : <button key={id} className={`nav-item ${page===id ? 'active' : ''}`} title={label} aria-label={label} aria-current={page===id ? 'page' : undefined} onClick={()=>navigate(id)}><Icon size={18} strokeWidth={1.75}/><span>{label}</span></button>)}</nav>
@@ -477,7 +478,9 @@ function App() {
    <header className="topbar">
     <div className="crumb"><current.icon size={17} strokeWidth={1.75}/><span>{current.label}</span>{page==='settings' && <><span aria-hidden="true">/</span><strong aria-current="page">{settingsSection==='providers' ? '供应商' : '系统设置'}</strong></>}</div>
     <form className="global-search" onSubmit={search}><Search size={15}/><input ref={searchBox} value={query} onChange={e=>setQuery(e.target.value)} aria-label="搜索会话原文或路径" placeholder="搜索会话或路径"/><kbd>Ctrl K</kbd></form>
-    <BudgetHealthRing budget={budget} onOpenUsage={()=>navigate('usage')} onOpenSettings={()=>openSettings('providers')}/>
+    <BudgetHealthRing budget={budget} onInspect={()=>{
+     if(Date.now()-budgetReadAt.current>15000)setBudgetTick(v=>v+1);
+    }} onOpenUsage={()=>navigate('usage')} onOpenSettings={()=>openSettings('providers')}/>
     {readerAvailable && <button ref={readerToggle} className="icon-button restore-reader" aria-controls="session-reader" aria-expanded={showReader} aria-label={showReader ? '收起阅读器' : '展开阅读器'} title={showReader ? '收起阅读器' : '展开阅读器'} onClick={()=>setReaderCollapsed(!readerCollapsed)}>{showReader ? <PanelRightClose size={18}/> : <PanelRightOpen size={18}/>}</button>}
     {about && update?.available && <UpdateButton update={update} activity={updateActivity} repository={about.repository} onInstall={()=>void installUpdate()}/>}
     {windowPinned !== undefined && <button type="button" className="icon-button window-pin" aria-label="窗口置顶" aria-pressed={windowPinned}
@@ -490,10 +493,13 @@ function App() {
     {notice && <div className="feedback" role="status"><Check size={16}/>{notice}<button className="icon-button" aria-label="收起提示" onClick={()=>setNotice('')}><X size={16}/></button></div>}
     {scanActive && page !== 'review' && page !== 'sessions' && scanNotice}
     {page==='review' && <>
-     <div className="intro">
-      <div><div className="date-line"><CalendarDays size={15}/>{formatDay(new Date())}</div><h1>工作回顾</h1><p>按项目查看各次会话处理了哪些问题、采取了什么做法，以及结果如何。</p></div>
+     <div className="intro review-intro">
+      <ReviewTitle title="工作回顾" description="按项目查看各次会话处理了哪些问题、采取了什么做法，以及结果如何。"/>
       <div className="intro-actions">
        {refreshAction}
+       <button className="button secondary review-model-button" aria-label="工作回顾设置" title="工作回顾设置" onClick={()=>setReviewConfigOpen(true)}>
+        <Cpu size={15}/><span>{budget?.review.model || '选择回顾模型'}</span><Settings2 size={14}/>
+       </button>
        <button type="button" className="button secondary ai-guide-cta" onClick={()=>setGuideDrawerOpen(true)}>
         <span className="ai-guide-dot" aria-hidden="true"/>
         <span>了解 AI 自动回顾</span>
@@ -501,7 +507,10 @@ function App() {
        </button>
       </div>
      </div>
-     <div className="review-controls"><ReviewDates range={reviewRange} onChange={next=>{setAutoRangeNotice(null);setReviewRange(next);}}/><AgentPicker counts={activeAgents} selected={selectedAgents} onChange={setAgents}/></div>
+     {reviewConfigOpen && <ReviewSettingsDialog api={api} profiles={connections.profiles} budget={budget?.review} demo={about?.demo===true}
+      close={()=>setReviewConfigOpen(false)} manage={()=>{setReviewConfigOpen(false);openSettings('providers');}}
+      changed={()=>setReviewTick(value=>value+1)}/>}
+     <div className="review-controls"><ReviewDates range={reviewRange} onChange={next=>{setAutoRangeNotice(null);setReviewRange(next);}}/><AgentPicker groups={activeAgents} selected={selectedAgents} onChange={setAgents}/></div>
      {scanNotice}
      {review ? <WorkReview review={review} selected={reviewProjects} onSelect={setReviewProjects}
       collapsed={collapsedReviewProjects} onCollapse={setCollapsedReviewProjects}
@@ -510,10 +519,13 @@ function App() {
       onChangeRange={next=>{setAutoRangeNotice(null);setReviewRange(next);}}
       onRefresh={()=>void refresh()} scanning={scanning}
       guideOpen={guideDrawerOpen} onCloseGuide={()=>setGuideDrawerOpen(false)}
-      demo={about?.demo===true} onSettings={()=>openSettings('providers')} onLogs={()=>navigate('logs',true)}
+      demo={about?.demo===true} onSettings={()=>setReviewConfigOpen(true)} onLogs={()=>navigate('logs',true)}
       onBrowse={()=>navigate('sessions')} onSearch={startSearch}
       onRetry={retryReviewSession} onSaveNote={saveReviewNote} open={open}/> : !error && !scanActive && <EagleLoading label="正在读取工作回顾"/>}
     </>}
+    {page==='observer' && <Suspense fallback={<EagleLoading label="读取 AI 记忆"/>}><ObserverDashboard api={api} budget={budget?.observer} profiles={connections.profiles} demo={about?.demo===true} sessions={activeSessions} open={open}
+     agentGroups={activeAgents} selectedAgents={selectedAgents} onAgentsChange={setAgents}
+     manage={()=>openSettings('providers')} system={()=>openSettings('system')} refresh={()=>void refresh()} refreshing={scanning} budgetChanged={()=>setBudgetTick(tick=>tick+1)}/></Suspense>}
     {page==='sessions' && <>
      <Heading title="会话" description={about?.demo ? '示例会话 · 按项目浏览 Agent 历史。' : '自动发现本机 Agent 的会话记录。'} action={refreshAction}/>
      <SessionLibrary listing={listing} scanning={scanning} scanNotice={scanNotice}
@@ -529,14 +541,14 @@ function App() {
      {!searching && !error && !searchResult?.hits.length && <Empty icon={<Search size={25}/>} title={searched ? '没有匹配的会话' : '搜索会话'}><p>{searched ? '试试缩短关键字，或调整筛选范围。' : '输入一个工作中记得的关键词。'}</p></Empty>}
     </>}
     {page==='notes' && <NotesWorkspace notes={notes} sessions={sessionMap} demo={about?.demo===true} onBrowse={()=>navigate('sessions')} open={open}
-     onDelete={async id=>{
-      await api('notes/delete',{id});
-      setNotes(current=>current?.filter(item=>item.id!==id));
+     onDelete={async (id, source)=>{
+      await api('notes/delete',{id, source});
+      setNotes(current=>current?.filter(item=>!(item.id===id && item.source===source)));
      }} fail={fail}/>}
-    {page==='reports' && <Reports listing={listing} agentCounts={activeAgents} selectedAgents={selectedAgents} onAgentsChange={setAgents} profiles={connections.profiles} onOpen={open} fail={fail}/>}
-    {page==='logs' && <><Heading title="平台日志" description="按级别、模块与时间范围排查会话扫描、自动回顾和模型连接记录。"/><PlatformLogs key={String(reviewLogs)} api={api} sessions={sessionMap} reviewOnly={reviewLogs} open={id=>open(id,undefined,'raw')}/></>}
-    {page==='usage' && <><Heading title="用量" description="统计此工作区中工作回顾、会话提炼、报告生成和连接测试消耗的 Token 与费用。"/><UsageDashboard api={api} onSettings={()=>openSettings('providers')} onBudgetChange={()=>setBudgetTick(tick=>tick+1)}/></>}
-    {page==='settings' && <>{settingsSection==='system' && <Heading title="系统设置"/>}{loadingConnections || about===undefined ? <EagleLoading label="正在读取本机设置"/> : <SettingsWorkspace section={settingsSection} connections={connections} api={api} onChange={async()=>{await loadConnections();setBudgetTick(tick=>tick+1);}} onBudgetChange={()=>setBudgetTick(tick=>tick+1)} demo={about?.demo===true}
+    {page==='reports' && <Reports listing={listing} agentGroups={activeAgents} selectedAgents={selectedAgents} onAgentsChange={setAgents} profiles={connections.profiles} onOpen={open} fail={fail}/>}
+    {page==='logs' && <><Heading title="平台日志" description="按级别、模块与时间范围排查会话扫描、自动回顾、AI 记忆和模型连接记录。"/><PlatformLogs key={String(reviewLogs)} api={api} sessions={sessionMap} reviewOnly={reviewLogs} open={id=>open(id,undefined,'raw')}/></>}
+    {page==='usage' && <><Heading title="用量" description="统计此工作区中工作回顾、AI 记忆、会话提炼、报告生成和连接测试消耗的 Token 与费用。"/><Suspense fallback={<EagleLoading label="读取用量"/>}><UsageDashboard api={api} budgets={budget} onSettings={()=>openSettings('providers')} onBudgetChange={()=>setBudgetTick(tick=>tick+1)}/></Suspense></>}
+    {page==='settings' && <>{settingsSection==='system' && <Heading title="系统设置"/>}{loadingConnections || about===undefined ? <EagleLoading label="正在读取本机设置"/> : <SettingsWorkspace agentGroups={activeAgents} section={settingsSection} connections={connections} budget={budget} api={api} onChange={async()=>{await loadConnections();setBudgetTick(tick=>tick+1);}} onBudgetChange={()=>setBudgetTick(tick=>tick+1)} demo={about?.demo===true}
      downloadBackup={async()=> (await request('backup')).blob()}
      onRestore={()=>{setReviewTick(tick=>tick+1);setBudgetTick(tick=>tick+1);void loadListing().catch(fail);}}/>}</>}
     {page==='about' && <>
@@ -555,15 +567,6 @@ function App() {
 }
 
 function Heading({ title, description, action }: {title:string;description?:string;action?:ReactNode}) { return <div className="intro standard"><div><h1>{title}</h1>{description && <p>{description}</p>}</div>{action}</div>; }
-
-function ReviewDates({range,onChange}:{range:ReviewRange;onChange:(range:ReviewRange)=>void}) {
- const from = typeof range==='number' ? dateValue(dayStart(1-range)) : range.from;
- const to = typeof range==='number' ? dateValue(dayStart()) : range.to;
- return <div className="review-time">
-  <div className="segments" role="group" aria-label="时间范围">{ranges.map(({value,label})=><button key={value} aria-pressed={range===value} onClick={()=>onChange(value)}>{label}</button>)}</div>
-  <DateRangePicker range={{from,to}} active={typeof range!=='number'} showRange onChange={onChange}/>
- </div>;
-}
 
 const gitMicroStepPattern = /^(?:暂存|提交|推送|拉取|切[换到]?分支|还原.*格式|生成\s*commit|提供\s*commit)/i;
 const gitMicroStepDetailPattern = /(?:放入\s*Git?\s*暂存区|commit\s*message|commit\s*信息|推送到远端|提交到\s*Git)/i;
@@ -992,20 +995,7 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,totalLocalSes
 
   <div className="section-line review-section">
    <div className="review-heading"><h2>项目回顾</h2>
-    <ReviewDropdown label={selected.size ? `筛选项目，已选 ${selected.size} 个` : '筛选项目'} className="review-project-picker"
-     trigger={<><Folder size={15}/>{selected.size ? `已选 ${selected.size} 个项目` : '全部项目'}<ChevronDown size={14}/></>}>
-     {close=><div className="review-project-options" role="group" aria-label="项目筛选">
-      {selected.size>0 && <button className="button text-button" onClick={()=>{close();onSelect(new Map());}}>清除项目筛选</button>}
-      {options.size===0 && <p>当前范围没有项目</p>}
-      {[...options].sort(([,a],[,b])=>a.project.localeCompare(b.project,'zh-CN') || projectOrigin(a).localeCompare(projectOrigin(b))).map(([key,session])=>
-       <label key={key} className="review-project-option"><input type="checkbox" checked={selected.has(key)} onChange={event=>{
-        const next = new Map(selected);
-        if (event.target.checked) next.set(key,session);
-        else next.delete(key);
-        onSelect(next);
-       }}/><span><strong>{session.project}</strong><small>{projectOrigin(session)}</small></span></label>)}
-     </div>}
-    </ReviewDropdown>
+    <ReviewProjectPicker options={options} selected={selected} onSelect={onSelect}/>
     {!localOnly && <div className="segments" role="group" aria-label="回顾展示模式">
      <button type="button" aria-pressed={viewMode==='focused'} onClick={()=>setViewMode('focused')}>聚焦重点</button>
      <button type="button" aria-pressed={viewMode==='all'} onClick={()=>setViewMode('all')}>全部条目</button>
@@ -1055,8 +1045,8 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,totalLocalSes
     </Empty>
    : <Empty icon={<Folder size={25}/>} title="暂未发现本机 Agent 会话">
      <p>Knooo 已自动检查本机常见 Agent 会话目录，开始一次对话后点击「刷新会话」即可按项目汇总展示。</p>
-     {coverage && coverage.roots.length > 0 && <ul className="cold-scan-grid" aria-label="已检测的本机会话来源">
-      {[...new Map(coverage.roots.map(root => [agentName(root), root])).entries()].map(([name, root]) => (
+     {coverage?.roots.some(root=>root.state!=='missing' || root.configured) && <ul className="cold-scan-grid" aria-label="已检测的本机会话来源">
+      {[...new Map(coverage.roots.filter(root=>root.state!=='missing' || root.configured).map(root => [agentName(root), root])).entries()].map(([name, root]) => (
        <li key={name} className={`cold-scan-item is-${root.state}`}>
         <strong>{name}</strong>
         <span>{root.state === 'scanned' ? '已扫描 · 暂无会话' : (scanLabels[root.state] ?? root.state)}</span>
@@ -1111,7 +1101,9 @@ function WorkReview({review,selected,onSelect,collapsed,onCollapse,totalLocalSes
 
 function noteToMarkdown(n: Note, session?: Session): string {
  const lines = [`## ${n.topic.title}`];
- if (session?.project) lines.push(`- 项目：${session.project}`);
+ if (n.source==='agent') lines.push('- Agent 写入的候选知识，待核验');
+ const projectName = n.project || session?.project;
+ if (projectName) lines.push(`- 项目：${projectName}`);
  if (n.topic.problem) lines.push(`- 问题：${n.topic.problem}`);
  if (n.topic.approach) lines.push(`- 做法：${n.topic.approach}`);
  if (n.topic.outcome) lines.push(`- 结果：${n.topic.outcome}`);
@@ -1123,18 +1115,18 @@ function noteToMarkdown(n: Note, session?: Session): string {
 function NotesWorkspace({notes,sessions,demo,onBrowse,open,onDelete,fail}:{
  notes?:Note[]; sessions:Map<string,Session>; demo:boolean;
  onBrowse:()=>void; open:OpenSession;
- onDelete:(id:number)=>Promise<void>; fail:(err:unknown)=>void;
+ onDelete:(id:number, source?:Note['source'])=>Promise<void>; fail:(err:unknown)=>void;
 }) {
  const [term, setTerm] = useState('');
  const [projectFilter, setProjectFilter] = useState('');
  const [copiedKey, setCopiedKey] = useState('');
- const [confirmDeleteId, setConfirmDeleteId] = useState<number>();
- const [deletingId, setDeletingId] = useState<number>();
+ const [confirmDeleteKey, setConfirmDeleteKey] = useState<string>();
+ const [deletingKey, setDeletingKey] = useState<string>();
 
  const projects = useMemo(() => {
   const names = new Set<string>();
   for (const n of notes ?? []) {
-   const name = sessions.get(n.sessionId)?.project;
+   const name = n.project || sessions.get(n.sessionId)?.project;
    if (name) names.add(name);
   }
   return [...names].sort((a, b) => a.localeCompare(b, 'zh-CN'));
@@ -1144,9 +1136,10 @@ function NotesWorkspace({notes,sessions,demo,onBrowse,open,onDelete,fail}:{
   const q = term.trim().toLowerCase();
   return (notes ?? []).filter(n => {
    const sess = sessions.get(n.sessionId);
-   if (projectFilter && (sess?.project || '') !== projectFilter) return false;
+   const projectName = n.project || sess?.project || '';
+   if (projectFilter && projectName !== projectFilter) return false;
    if (!q) return true;
-   return [n.topic.title, n.topic.problem, n.topic.approach, n.topic.outcome, n.topic.lesson, n.topic.exercise, sess?.project]
+   return [n.topic.title, n.topic.problem, n.topic.approach, n.topic.outcome, n.topic.lesson, n.topic.exercise, projectName, n.agent]
     .filter(Boolean)
     .join(' ')
     .toLowerCase()
@@ -1164,15 +1157,16 @@ function NotesWorkspace({notes,sessions,demo,onBrowse,open,onDelete,fail}:{
   }
  }
 
- async function removeNote(id: number) {
-  setDeletingId(id);
+ async function removeNote(n: Note) {
+  const key = `${n.source ?? 'user'}-${n.id}`;
+  setDeletingKey(key);
   try {
-   await onDelete(id);
-   setConfirmDeleteId(undefined);
+   await onDelete(n.id, n.source);
+   setConfirmDeleteKey(undefined);
   } catch (err) {
    fail(err);
   } finally {
-   setDeletingId(undefined);
+   setDeletingKey(undefined);
   }
  }
 
@@ -1219,15 +1213,18 @@ function NotesWorkspace({notes,sessions,demo,onBrowse,open,onDelete,fail}:{
    ) : (
     <div className="notes-list">
      {filtered.map(n => {
-      const sess = sessions.get(n.sessionId);
-      const copyId = `note-${n.id}`;
-      return <article className="note-card" key={n.id}>
+      const sess = n.sessionId ? sessions.get(n.sessionId) : undefined;
+      const projectName = n.project || sess?.project;
+      const noteKey = `${n.source ?? 'user'}-${n.id}`;
+      const copyId = `note-${noteKey}`;
+      return <article className="note-card" key={noteKey}>
        <div className="note-card-head">
         <div>
          <div className="note-card-meta">
           {sess && <AgentBadge source={sess}/>}
-          {sess?.project && <span className="provider-tag">{sess.project}</span>}
-          {n.topic.status && topicStatus[n.topic.status] && <span className="topic-status" data-status={n.topic.status}>{topicStatus[n.topic.status]}</span>}
+          {n.source === 'agent' && <span className="provider-tag is-accent">候选知识 · Agent 写入{n.agent ? ` · ${n.agent}` : ''}</span>}
+          {projectName && <span className="provider-tag">{projectName}</span>}
+          {n.source !== 'agent' && n.topic.status && topicStatus[n.topic.status] && <span className="topic-status" data-status={n.topic.status}>{topicStatus[n.topic.status]}</span>}
          </div>
          <h3>{n.topic.title}</h3>
         </div>
@@ -1236,19 +1233,19 @@ function NotesWorkspace({notes,sessions,demo,onBrowse,open,onDelete,fail}:{
           {copiedKey === copyId ? <Check size={14}/> : <Copy size={14}/>}
           {copiedKey === copyId ? '已复制' : '复制'}
          </button>
-         <button type="button" className="button secondary" onClick={() => {
+         {n.sessionId && <button type="button" className="button secondary" onClick={() => {
           const id = n.topic.evidenceStale ? undefined : n.topic.evidence[0];
           open(n.sessionId, id, 'raw', id ? n.topic.evidenceVersions?.[id] : undefined);
-         }}>原文 <ArrowUpRight size={14}/></button>
+         }}>原文 <ArrowUpRight size={14}/></button>}
          {!demo && (
           <button
            type="button"
-           className={`button text-button note-delete-btn${confirmDeleteId === n.id ? ' is-confirm' : ''}`}
-           disabled={deletingId === n.id}
-           onClick={() => confirmDeleteId === n.id ? void removeNote(n.id) : setConfirmDeleteId(n.id)}
+           className={`button text-button note-delete-btn${confirmDeleteKey === noteKey ? ' is-confirm' : ''}`}
+           disabled={deletingKey === noteKey}
+           onClick={() => confirmDeleteKey === noteKey ? void removeNote(n) : setConfirmDeleteKey(noteKey)}
           >
            <Trash2 size={14}/>
-           {deletingId === n.id ? '删除中…' : confirmDeleteId === n.id ? '确认删除' : '删除'}
+           {deletingKey === noteKey ? '删除中…' : confirmDeleteKey === noteKey ? '确认删除' : '删除'}
           </button>
          )}
         </div>
@@ -1468,14 +1465,14 @@ function SessionLibrary({listing,scanning,scanNotice,freshness,selected,open,rel
  const projectSessions=activeProjects.size
   ? locationSessions.filter(s=>activeProjects.has(rootProjectKeys.get(s.id) ?? projectKey(s)))
   : locationSessions;
- const availableAgents=countAgents(projectSessions);
- const selectedAgents=storedAgents.filter(agent=>availableAgents.has(agent));
+ const availableAgents=groupAgents(projectSessions);
+ const selectedAgents=[...availableAgents].filter(([key,group])=>storedAgents.includes(key) || storedAgents.includes(agentKey(group.latest))).map(([key])=>key);
  const term=query.trim();
  const key=agentQuery({q:term},selectedAgents);
  const matches=term && search?.key===key ? search.matches : undefined;
  const searching=!!term && search?.key!==key;
  const searchError=term && search?.key===key ? search.error : undefined;
- const sessions=selectedAgents.length ? projectSessions.filter(s=>selectedAgents.includes(agentKey(s))) : projectSessions;
+ const sessions=selectedAgents.length ? projectSessions.filter(s=>selectedAgents.includes(sourceKey(s))) : projectSessions;
  const matchCount=matches ? sessions.filter(s=>Object.hasOwn(matches,s.id)).length : sessions.length;
  const loading=scanning && (!matchCount || searching);
  const selection=picking ? {picked,toggle(id:string){setPicked(current=>{
@@ -1553,7 +1550,7 @@ function SessionLibrary({listing,scanning,scanNotice,freshness,selected,open,rel
  const projectKeyToken=[...activeProjects].sort().join(',');
  return <>
   <div className="history-toolbar">
-   <AgentPicker counts={availableAgents} selected={selectedAgents} onChange={selectAgents} disabled={busy}/>
+   <AgentPicker groups={availableAgents} selected={selectedAgents} onChange={selectAgents} disabled={busy}/>
    <div className="history-actions">
     <label className="select"><SquareTerminal size={16}/><select aria-label="运行环境" value={activeLocation} disabled={busy} onChange={e=>{setLocation(e.target.value);resetSelection();}}><option value="">全部环境</option>{locations.map(([id,label])=><option key={id} value={id}>{label}</option>)}</select><ChevronDown size={13}/></label>
     <ReviewDropdown label={activeProjects.size ? `筛选项目，已选 ${activeProjects.size} 个` : '筛选项目'}
@@ -1926,8 +1923,8 @@ function localTimestamp(date:Date) {
  const offset = -date.getTimezoneOffset();
  return `${dateValue(date)}T${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}:00${offset<0 ? '-' : '+'}${twoDigits(Math.floor(Math.abs(offset)/60))}:${twoDigits(Math.abs(offset)%60)}`;
 }
-function Reports({listing,agentCounts,selectedAgents,onAgentsChange,profiles,onOpen,fail}:{
- listing:Listing;agentCounts:ReadonlyMap<string,number>;selectedAgents:readonly string[];onAgentsChange:(agents:string[])=>void;profiles:Profile[];
+function Reports({listing,agentGroups,selectedAgents,onAgentsChange,profiles,onOpen,fail}:{
+ listing:Listing;agentGroups:AgentGroups;selectedAgents:readonly string[];onAgentsChange:(agents:string[])=>void;profiles:Profile[];
  onOpen:OpenSession;fail:(e:unknown)=>void;
 }) {
  const [view,setView] = useState<ReportView>(()=>{
@@ -2131,7 +2128,7 @@ function Reports({listing,agentCounts,selectedAgents,onAgentsChange,profiles,onO
     </optgroup>)}
    </select><ChevronDown size={13}/></label>
   </div>
-  <AgentPicker counts={agentCounts} selected={selectedAgents} onChange={onAgentsChange}/>
+  <AgentPicker groups={agentGroups} selected={selectedAgents} onChange={onAgentsChange}/>
   {currentProjects?.error && <p className="feedback error" role="alert">{currentProjects.error}</p>}
   {actions}
  </section>

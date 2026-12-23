@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -18,8 +20,9 @@ type Input struct {
 }
 
 type Config struct {
-	MagpiePrices    *MagpiePrices `json:"-"`
-	OnUsage         func(Usage)   `json:"-"`
+	BeforeRequest   func(context.Context) error `json:"-"`
+	MagpiePrices    *MagpiePrices               `json:"-"`
+	OnUsage         func(Usage)                 `json:"-"`
 	Provider        string
 	Model           string
 	APIKey          string
@@ -30,7 +33,19 @@ type Config struct {
 }
 
 func (c Config) IsGateway() bool {
-	return c.Provider == "gateway" || c.Provider == "gateway-responses"
+	_, gateway := c.protocol()
+	return gateway
+}
+
+func (c Config) protocol() (string, bool) {
+	provider := strings.ToLower(strings.TrimSpace(c.Provider))
+	switch provider {
+	case "gateway", "gateway-responses":
+		return provider, true
+	case "gateway-anthropic", "gateway-gemini":
+		return strings.TrimPrefix(provider, "gateway-"), true
+	}
+	return provider, false
 }
 
 type Topic struct {
@@ -39,6 +54,8 @@ type Topic struct {
 	Approach string   `json:"approach,omitempty"`
 	Outcome  string   `json:"outcome"`
 	Status   string   `json:"status"`
+	Kind     string   `json:"kind,omitempty"`
+	Files    []string `json:"files,omitempty"`
 	Lesson   string   `json:"lesson"`
 	Exercise string   `json:"exercise"`
 	Evidence []string `json:"evidence"`
@@ -92,6 +109,8 @@ func parseTopics(text string, refs map[string]int) ([]Topic, error) {
 		topic.ReviewHistory = nil
 		topic.EvidenceVersions = nil
 		topic.EvidenceStale = false
+		topic.Kind = NormalizeTopicKind(topic.Kind)
+		topic.Files = NormalizeTopicFiles(topic.Files)
 		if strings.TrimSpace(topic.Title) == "" || len(topic.Evidence) == 0 {
 			return nil, fmt.Errorf("第 %d 个问题缺少标题或原文依据", i+1)
 		}
@@ -283,4 +302,152 @@ func extractSingleJSONObject(text string) (string, bool) {
 		return "", false
 	}
 	return candidate, true
+}
+
+// NormalizeTopicKind normalizes optional semantic categories used for agent memory filtering.
+func NormalizeTopicKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "bugfix", "fix", "bug":
+		return "bugfix"
+	case "feature", "feat":
+		return "feature"
+	case "decision", "arch", "architecture":
+		return "decision"
+	case "refactor", "cleanup":
+		return "refactor"
+	case "pitfall", "lesson", "gotcha":
+		return "pitfall"
+	case "discovery", "investigation", "research":
+		return "discovery"
+	default:
+		return ""
+	}
+}
+
+// NormalizeTopicFiles cleans, deduplicates, and bounds topic file path references.
+func NormalizeTopicFiles(files []string) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(files), 16))
+	seen := make(map[string]bool, len(files))
+	for _, raw := range files {
+		clean := strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
+		clean = strings.TrimPrefix(clean, "./")
+		clean = strings.Trim(clean, "`\"'(),;:[]")
+		if clean == "" || len(clean) > 260 || strings.ContainsAny(clean, "\r\n\t") || strings.Contains(clean, "://") {
+			continue
+		}
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
+			if len(out) == 16 {
+				break
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// InferTopicKind returns the normalized explicit kind or a deterministic category heuristic.
+func InferTopicKind(topic Topic) string {
+	if kind := NormalizeTopicKind(topic.Kind); kind != "" {
+		return kind
+	}
+	text := strings.ToLower(strings.Join([]string{topic.Title, topic.Problem, topic.Approach, topic.Outcome, topic.Lesson}, " "))
+	switch {
+	case strings.TrimSpace(topic.Lesson) != "" || containsAnyFolded(text, "踩坑", "教训", "pitfall", "gotcha", "caveat"):
+		return "pitfall"
+	case containsAnyFolded(text, "修复", "报错", "异常", "故障", "失败", "超时", "丢失", "去重", "扣款", "panic", "error", "bug", "fix", "crash", "timeout", "stale"):
+		return "bugfix"
+	case containsAnyFolded(text, "选型", "决策", "决定", "架构", "协议", "方案选择", "取舍", "改用", "decision", "architecture", "tradeoff", "design"):
+		return "decision"
+	case containsAnyFolded(text, "重构", "拆分", "整理", "精简", "refactor", "cleanup", "simplify"):
+		return "refactor"
+	case containsAnyFolded(text, "新增", "实现", "支持", "添加", "接入", "创建", "补齐", "feature", "implement", "support", "add"):
+		return "feature"
+	case topic.Status == "observed" || containsAnyFolded(text, "排查", "核实", "检查", "盘点", "发现", "investigat", "check", "audit", "discover"):
+		return "discovery"
+	default:
+		return "feature"
+	}
+}
+
+func containsAnyFolded(text string, needles ...string) bool {
+	for _, needle := range needles {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+var topicFilePattern = regexp.MustCompile(`(?:^|[\s` + "`" + `"'(\[，,：:])((?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+(?:\.[A-Za-z0-9]{1,10})?|(?:[A-Za-z0-9_-]+\.(?:go|ts|tsx|js|jsx|py|rs|java|kt|sql|md|json|ya?ml|toml|css|html|sh|ps1|nsi)))\b`)
+
+var knownRepoDirPrefixes = []string{
+	"cmd/", "internal/", "pkg/", "ui/", "src/", "docs/", "packaging/",
+	"scripts/", "test/", "tests/", "web/", "app/", "api/", "config/",
+	".github/", ".agents/", "website/", "build/",
+}
+
+var knownFileExtensions = map[string]bool{
+	".go": true, ".ts": true, ".tsx": true, ".js": true, ".jsx": true, ".mjs": true, ".cjs": true,
+	".py": true, ".rs": true, ".java": true, ".kt": true, ".c": true, ".h": true, ".cpp": true, ".m": true,
+	".sql": true, ".md": true, ".json": true, ".yaml": true, ".yml": true, ".toml": true,
+	".css": true, ".scss": true, ".html": true, ".sh": true, ".ps1": true, ".nsi": true,
+	".svg": true, ".png": true, ".jpg": true, ".ico": true, ".txt": true, ".mod": true, ".sum": true,
+	".jsonl": true, ".sqlite": true, ".db": true, ".xml": true, ".ini": true, ".cfg": true, ".rc": true,
+}
+
+func looksLikeRepoPath(candidate string) bool {
+	if strings.Contains(candidate, "://") {
+		return false
+	}
+	lower := strings.ToLower(candidate)
+	if dot := strings.LastIndexByte(lower, '.'); dot >= 0 && dot > strings.LastIndexByte(lower, '/') {
+		if knownFileExtensions[lower[dot:]] {
+			return true
+		}
+	}
+	if strings.Contains(candidate, "/") {
+		for _, prefix := range knownRepoDirPrefixes {
+			if strings.HasPrefix(lower, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ExtractTopicFiles combines explicit topic files with repo-relative paths referenced in its prose.
+func ExtractTopicFiles(topic Topic) []string {
+	candidates := slices.Clone(topic.Files)
+	text := strings.Join([]string{topic.Title, topic.Problem, topic.Approach, topic.Outcome, topic.Lesson}, "\n")
+	for _, match := range topicFilePattern.FindAllStringSubmatchIndex(text, -1) {
+		if len(match) < 4 {
+			continue
+		}
+		start, end := match[2], match[3]
+		if start > 0 {
+			prev := text[start-1]
+			if prev == ':' || prev == '@' || prev == '.' {
+				continue
+			}
+			if start >= 2 && text[start-2:start] == "//" {
+				continue
+			}
+		}
+		candidate := text[start:end]
+		if strings.HasPrefix(candidate, "v") && !strings.Contains(candidate, "/") {
+			continue
+		}
+		if !looksLikeRepoPath(candidate) {
+			continue
+		}
+		candidates = append(candidates, candidate)
+	}
+	return NormalizeTopicFiles(candidates)
 }

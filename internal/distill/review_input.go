@@ -15,6 +15,15 @@ var reviewNoise = []string{
 	"<task-notification>", "<agent-notification>", "[Compressed conversation section]",
 }
 
+// CleanInputText strips system/environment noise wrappers from a raw message text.
+func CleanInputText(raw string) (string, bool) {
+	cleaned, ok := cleanReviewInput(Input{ID: "x", Role: "user", Text: raw})
+	if !ok {
+		return "", false
+	}
+	return cleaned.Text, true
+}
+
 func cleanReviewInput(message Input) (Input, bool) {
 	text := strings.TrimSpace(message.Text)
 	if strings.HasPrefix(text, "# AGENTS.md instructions for ") {

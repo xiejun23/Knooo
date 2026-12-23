@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,12 +26,29 @@ func Models(ctx context.Context, config Config) ([]Model, error) {
 	return listModels(ctx, config, nil)
 }
 
+func catalogLimit(current int, aliases ...json.RawMessage) int {
+	if current > 0 {
+		return current
+	}
+	for _, raw := range aliases {
+		var number json.Number
+		if len(raw) == 0 || json.Unmarshal(raw, &number) != nil {
+			continue
+		}
+		if n, err := strconv.Atoi(number.String()); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
 func listModels(ctx context.Context, config Config, transport http.RoundTripper) ([]Model, error) {
 	provider, base, headers, err := connection(config)
 	if err != nil {
 		return nil, err
 	}
 	endpoint := base + "/models"
+	codexCatalog := provider == "gateway" || provider == "gateway-responses"
 	models := []Model{}
 	var prices map[string]magpieRate
 	if config.MagpiePrices != nil {
@@ -51,7 +69,11 @@ func listModels(ctx context.Context, config Config, transport http.RoundTripper)
 		var page struct {
 			Data []struct {
 				Model
-				Pricing json.RawMessage `json:"pricing"`
+				CatalogName         json.RawMessage `json:"name"`
+				ContextLength       json.RawMessage `json:"context_length"`
+				MaxInputTokens      json.RawMessage `json:"max_input_tokens"`
+				MaxCompletionTokens json.RawMessage `json:"max_completion_tokens"`
+				Pricing             json.RawMessage `json:"pricing"`
 			} `json:"data"`
 			Models []struct {
 				Slug        string   `json:"slug"`
@@ -67,10 +89,18 @@ func listModels(ctx context.Context, config Config, transport http.RoundTripper)
 			LastID    string `json:"last_id"`
 		}
 		if json.Unmarshal(data, &page) != nil ||
-			(page.Data == nil && !(page.Models != nil && (config.IsGateway() || provider == "gemini"))) {
+			(page.Data == nil && !(page.Models != nil && (codexCatalog || provider == "gemini"))) {
 			return nil, errors.New("服务商返回了无法识别的模型目录，请检查 API 地址，或手动填写模型 ID 后测试连接")
 		}
 		for _, item := range page.Data {
+			if strings.TrimSpace(item.Name) == "" && len(item.CatalogName) != 0 {
+				var name string
+				if json.Unmarshal(item.CatalogName, &name) == nil {
+					item.Name = strings.TrimSpace(name)
+				}
+			}
+			item.ContextWindow = catalogLimit(item.ContextWindow, item.ContextLength, item.MaxInputTokens)
+			item.MaxOutputTokens = catalogLimit(item.MaxOutputTokens, item.MaxCompletionTokens)
 			if prices != nil && len(item.Pricing) != 0 && !seen[item.ID] {
 				var rate magpieRate
 				if json.Unmarshal(item.Pricing, &rate) == nil {
@@ -80,7 +110,7 @@ func listModels(ctx context.Context, config Config, transport http.RoundTripper)
 			add(item.Model)
 		}
 		for _, model := range page.Models {
-			if config.IsGateway() && model.Slug != "" {
+			if codexCatalog && model.Slug != "" {
 				add(Model{ID: model.Slug, Name: model.CodexName, ContextWindow: model.Context})
 			} else if provider == "gemini" && model.Name != "" && slices.Contains(model.Methods, "generateContent") {
 				add(Model{ID: strings.TrimPrefix(model.Name, "models/"), Name: model.DisplayName, MaxOutputTokens: model.OutputLimit})

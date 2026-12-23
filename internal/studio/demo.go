@@ -2,6 +2,7 @@ package studio
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -87,6 +88,38 @@ func (a *app) demoReviews() error {
 		topic := distill.Topic{Title: review.title, Problem: review.problem, Approach: review.approach, Outcome: review.outcome, Status: review.status, Evidence: []string{session.Messages[0].ID, session.Messages[1].ID}}
 		checkpoint := reviewCheckpoint{Consumed: len(session.Messages), Topics: []distill.Topic{topic}}
 		if _, err := a.saveReview(context.Background(), session.ID, a.revisions[session.ID], checkpoint, storedReview{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *app) demoObservations() error {
+	samples := []struct {
+		index               int
+		kind, title, lesson string
+	}{
+		{0, "decision", "用订单号统一支付回调的幂等键", "给支付回调增加入口时，复用订单幂等键，并在同一事务中完成扣款和状态更新。"},
+		{1, "feature", "用 trace ID 串起 Webhook 重试", "排查超时先查同一 trace ID 下的响应状态和下次执行时间。"},
+		{2, "decision", "会话筛选状态由 URL 保存", "筛选项变动时同步查询参数，让刷新和浏览器历史都能恢复筛选。"},
+		{3, "pitfall", "遇到半行 JSON 时保留未读字节", "增量扫描要等到换行再解析，避免丢失下一次追加的内容。"},
+		{5, "discovery", "读取超时用例无法验证连接超时", "这两种超时需要分别构造测试。"},
+		{7, "bugfix", "日志查询和导出使用不同的时区", "查询时统一换算为 UTC，输出时恢复用户选择的时区。"},
+	}
+	profile := demoProfiles()[1]
+	settings, _ := json.Marshal(observerSettings{ConnectionID: profile.ID, Model: profile.Model, WindowDays: 3})
+	if _, err := a.db.Exec("INSERT INTO settings VALUES ('observer',?)", string(settings)); err != nil {
+		return err
+	}
+	for _, sample := range samples {
+		s := a.sessions[sample.index]
+		t := distill.Topic{Title: sample.title, Kind: sample.kind, Problem: s.Messages[0].Text, Outcome: s.Messages[1].Text, Lesson: sample.lesson,
+			Status: "observed", Evidence: []string{s.Messages[0].ID, s.Messages[1].ID}}
+		content, _ := json.Marshal(stampTopicEvidence([]distill.Topic{t}, s.Messages)[0])
+		if _, err := a.db.Exec("INSERT INTO observations(session,content,model,updated) VALUES(?,?,?,?)", s.ID, string(content), profile.Model, s.Updated); err != nil {
+			return err
+		}
+		if _, err := a.db.Exec("INSERT INTO observer_sessions(session,revision,consumed,kept,model,updated) VALUES(?,?,?,?,?,?)", s.ID, a.revisions[s.ID], len(s.Messages), len(s.Messages), profile.Model, s.Updated); err != nil {
 			return err
 		}
 	}

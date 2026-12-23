@@ -303,8 +303,11 @@ func (a *app) rememberUsageMarket(id, market string) error {
 	return err
 }
 
+// New rows snapshot free billing at request time, so a paid gateway may use a local port.
+const usageMarketSQL = `CASE WHEN b.market='local-free' AND u.purpose!='legacy' AND NOT u.is_free THEN '' ELSE coalesce(b.market,'') END`
+
 // Historical token splits are sufficient to apply this release's price list offline.
-func addReferenceEstimates(ctx context.Context, tx *sql.Tx, from, until int64, connectionID string, result []usageRow) error {
+func addReferenceEstimates(ctx context.Context, tx *sql.Tx, from, until int64, filter usageFilter, result []usageRow) error {
 	pending := make(map[[2]string]*usageRow)
 	allRows := make(map[[2]string]*usageRow)
 	for i := range result {
@@ -347,14 +350,11 @@ func addReferenceEstimates(ctx context.Context, tx *sql.Tx, from, until int64, c
 	if len(pending) == 0 {
 		return nil
 	}
-	query := `SELECT u.connection_id, u.model, coalesce(b.market,''), u.input, u.output, u.cache_read, u.cache_write
+	query := `SELECT u.connection_id, u.model, ` + usageMarketSQL + `, u.input, u.output, u.cache_read, u.cache_write
  FROM model_usage u LEFT JOIN model_usage_markets b USING(connection_id)
- WHERE u.external_id IS NULL AND u.metered AND u.reported_usd IS NULL AND u.catalog_usd IS NULL AND occurred_at >= ? AND occurred_at < ?`
+ WHERE u.external_id IS NULL AND NOT u.is_free AND u.metered AND u.reported_usd IS NULL AND u.catalog_usd IS NULL AND occurred_at >= ? AND occurred_at < ?`
 	args := []any{from, until}
-	if connectionID != "" {
-		query += ` AND u.connection_id = ?`
-		args = append(args, connectionID)
-	}
+	query, args = filter.apply(query, args)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -377,7 +377,7 @@ func addReferenceEstimates(ctx context.Context, tx *sql.Tx, from, until int64, c
 		if row.Reference == nil {
 			row.Reference = &referenceEstimate{Currency: estimate.Currency, Source: estimate.Source}
 		}
-		if row.ReferencePrice == nil && refPrice != nil {
+		if refPrice != nil && (row.ReferencePrice == nil || markets[id] != market) {
 			row.ReferencePrice = refPrice
 		}
 		row.Reference.Count++

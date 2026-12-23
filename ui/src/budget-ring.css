@@ -1,0 +1,17 @@
+.budget-ring-pair { display: inline-flex; align-items: center; gap: 4px; }
+.budget-ring-wrap .budget-popover {
+ width: 328px;
+ max-height: calc(100dvh - var(--bar) - 24px);
+ overflow: auto;
+}
+.budget-summary { display: grid; gap: 12px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.budget-summary > section { display: grid; align-content: start; gap: 6px; min-width: 0; }
+.budget-summary-model, .budget-summary-amounts { color: var(--muted); font-size: 12px; }
+.budget-summary-model { overflow-wrap: anywhere; }
+.budget-summary-amounts { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; }
+.budget-summary-amounts b { color: var(--ink); font-size: 14px; font-weight: 600; }
+.budget-summary .budget-meter-bar { transition: none; }
+@media (max-width: 600px) {
+ .budget-ring-pair .budget-ring-trigger { width: 32px; }
+ .budget-ring-wrap .budget-popover { position: fixed; inset: calc(var(--bar) + 6px) 10px auto auto; }
+}

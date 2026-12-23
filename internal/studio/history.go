@@ -62,12 +62,18 @@ func (a *app) setHistoryArchive(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err == nil {
+			err = a.syncMemoryIndexTx(ctx, tx)
+		}
+		if err == nil {
 			err = tx.Commit()
 		}
 	}
 	if err != nil {
 		http.Error(w, "无法保存会话归档", http.StatusInternalServerError)
 		return
+	}
+	if *body.Archived {
+		a.cancelArchivedObservations(body.IDs)
 	}
 	a.wakeReview(true)
 	jsonReply(w, map[string]bool{"ok": true})
@@ -116,16 +122,9 @@ func projectPath(s sessions.Session) string {
 	return s.ProjectPath
 }
 
-func sessionLocation(s sessions.Session) string {
-	if s.WSL != "" {
-		return "wsl:" + s.WSL
-	}
-	return s.Platform
-}
-
 func inProject(s sessions.Session, path, location string) bool {
 	return (path == "" || path == s.ProjectPath || path == projectPath(s)) &&
-		(location == "" || location == sessionLocation(s))
+		(location == "" || location == s.LocationKey())
 }
 
 func matchesSessionMetadata(s sessions.Session, query string) bool {

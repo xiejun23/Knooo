@@ -11,3 +11,31 @@
 - WorkBuddy — [Magpie 的 WorkBuddy 图标](https://github.com/yetone/magpie/blob/7852d166a6ba560a626e30e4e8a3480ae4231ab6/internal/gui/assets/icons/workbuddy-color.svg)。
 - DeepSeek Harness — [Magpie 的 DeepSeek 图标](https://github.com/yetone/magpie/blob/7852d166a6ba560a626e30e4e8a3480ae4231ab6/internal/gui/assets/icons/deepseek-color.svg)。
 - Antigravity — [Google Antigravity 官方站点的彩色图标](https://antigravity.google/assets/image/brand/antigravity-icon__full-color.svg)。
+- Cursor — [Cursor 官方站点](https://cursor.com/favicon.svg)图标。
+- Windsurf — [Windsurf 官方站点](https://windsurf.com/favicon.svg)图标。
+- OpenCode — [OpenCode 官方站点](https://opencode.ai/favicon.svg)图标。
+- Hermes Agent — Hermes Agent 官方桌面/Web 头像图标（`~/.hermes/assets/avatar.png`）。
+
+CodeBuddy、OpenClaw、oh-my-pi、Factory Droid、Qoder、Cline、Kiro、TRAE、Roo Code、VS Code 和 Zed 图标取自 [Magpie 图标目录](https://github.com/yetone/magpie/tree/2cf5f35ef09add4d86eb5d5bdf613897b12688be/internal/gui/assets/icons)。Kimi Code 复用本项目的 Kimi 图标。
+
+MIT License
+
+Copyright (c) 2026 yetone
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

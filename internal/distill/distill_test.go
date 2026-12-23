@@ -381,6 +381,28 @@ func mockResponse(status int, body string) *http.Response {
 	}
 }
 
+func TestListModelsCatalogAliases(t *testing.T) {
+	const catalog = `{"data":[
+		{"id":"deepseek-v4.1-flash","owned_by":"workbuddy","name":"DeepSeek-V4.1-Flash","vendor":"f","context_length":1000000,"max_input_tokens":900000,"max_output_tokens":393216},
+		{"id":"fallback","name":{},"context_length":"unknown","max_input_tokens":32768,"max_completion_tokens":"2048"},
+		{"id":"invalid","context_length":-1,"max_input_tokens":[],"max_completion_tokens":false},
+		{"id":"standard","display_name":"Primary","name":"Alias","context_window":8192,"context_length":4096,"max_output_tokens":512,"max_completion_tokens":256}
+	]}`
+	config := Config{Provider: "gateway", BaseURL: "http://127.0.0.1:8788/v1"}
+	got, err := listModels(t.Context(), config, testTransport(func(*http.Request) (*http.Response, error) {
+		return mockResponse(http.StatusOK, catalog), nil
+	}))
+	want := []Model{
+		{ID: "deepseek-v4.1-flash", Owner: "workbuddy", Name: "DeepSeek-V4.1-Flash", ContextWindow: 1000000, MaxOutputTokens: 393216},
+		{ID: "fallback", ContextWindow: 32768, MaxOutputTokens: 2048},
+		{ID: "invalid"},
+		{ID: "standard", Name: "Primary", ContextWindow: 8192, MaxOutputTokens: 512},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("models = %+v, %v; want %+v", got, err, want)
+	}
+}
+
 func TestListModelsPagination(t *testing.T) {
 	for _, tc := range []struct {
 		provider, base, credential, first, query, second string
@@ -744,6 +766,75 @@ func TestReasoningEffortPayloads(t *testing.T) {
 			cfg := Config{Provider: tc.provider, Model: "test-model", BaseURL: tc.baseURL, APIKey: fakeKey, ReasoningEffort: tc.effort}
 			if _, err := requestText(context.Background(), cfg, "sys", "hi", 256, transport); err != nil {
 				t.Fatalf("requestText failed: %v", err)
+			}
+		})
+	}
+}
+
+func TestNativeGatewayProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		provider, version, path, key, budget, catalog, reply string
+	}{
+		{"gateway-anthropic", "/v1", "/messages", "x-api-key", `"budget_tokens":1024`,
+			`{"data":[{"id":"demo"}]}`,
+			`{"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":3,"output_tokens":1}}`},
+		{"gateway-gemini", "/v1beta", "/models/demo:generateContent", "x-goog-api-key", `"thinkingBudget":1024`,
+			`{"models":[{"name":"models/demo","supportedGenerationMethods":["generateContent"]}]}`,
+			`{"candidates":[{"content":{"parts":[{"text":"OK"}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}`},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("User-Agent") != "knooo" || r.Header.Values("Authorization") != nil {
+					t.Error("unexpected gateway headers")
+				}
+				if tc.provider == "gateway-anthropic" && r.Header.Get("anthropic-version") != "2023-06-01" {
+					t.Error("missing Anthropic version")
+				}
+				switch r.Method + " " + r.URL.Path {
+				case "GET " + tc.version + "/models":
+					if r.Header.Get(tc.key) != fakeKey {
+						t.Error("missing provider credential")
+					}
+					io.WriteString(w, tc.catalog)
+				case "POST " + tc.version + tc.path:
+					if r.Header.Values(tc.key) != nil {
+						t.Error("sent empty provider credential")
+					}
+					body, _ := io.ReadAll(r.Body)
+					if !strings.Contains(string(body), "Connection test") || !strings.Contains(string(body), tc.budget) {
+						t.Errorf("missing prompt or reasoning budget: %s", body)
+					}
+					io.WriteString(w, tc.reply)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer gateway.Close()
+
+			cfg := Config{Provider: tc.provider, BaseURL: gateway.URL, Model: "demo", APIKey: fakeKey, ReasoningEffort: "low"}
+			models, err := Models(context.Background(), cfg)
+			if err != nil || len(models) != 1 || models[0].ID != cfg.Model {
+				t.Fatalf("catalog %v, err %v", models, err)
+			}
+			var usage Usage
+			cfg.APIKey = ""
+			cfg.OnUsage = func(u Usage) { usage = u }
+			if err := TestModel(context.Background(), cfg); err != nil || !usage.Known || usage.Input != 3 || usage.Output != 1 {
+				t.Fatalf("test model usage %+v, err %v", usage, err)
+			}
+			cfg.BaseURL = "http://example.org"
+			if _, err := ConnectionBase(cfg); err == nil {
+				t.Fatal("accepted a non-loopback gateway")
+			}
+			cfg.Provider = strings.TrimPrefix(tc.provider, "gateway-")
+			cfg.BaseURL = ""
+			if _, err := ConnectionBase(cfg); err == nil {
+				t.Fatal("accepted remote provider without credentials")
+			}
+			cfg.BaseURL = gateway.URL
+			cfg.APIKey = fakeKey
+			if _, err := ConnectionBase(cfg); err == nil {
+				t.Fatal("accepted plaintext HTTP for a remote provider")
 			}
 		})
 	}

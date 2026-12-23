@@ -62,6 +62,41 @@ func limitRecordCache(files map[source]*cachedFile, budget int) {
 	}
 }
 
+// ReadTranscriptMessages parses messages from a single transcript file on disk without
+// opening the shared archive SQLite database. Pass the session ID for a shared source database.
+func ReadTranscriptMessages(agent, path, sessionID string) ([]Message, error) {
+	if !SupportedAgent(agent) {
+		return nil, fmt.Errorf("unsupported agent %q", agent)
+	}
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("empty transcript path")
+	}
+	src := source{agent: agent, path: path}
+	if databaseName(agent) != "" {
+		if sessionID == "" {
+			return nil, errors.New("session ID required for a shared database")
+		}
+		snapshot, err := databaseSnapshot(path)
+		if err != nil {
+			return nil, err
+		}
+		files, err := src.readDatabase(snapshot, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		src.sessionID = sessionID
+		if file := files[src]; file != nil {
+			return file.parsed.session.Messages, nil
+		}
+		return nil, fmt.Errorf("session %q not found", sessionID)
+	}
+	cached, err := src.refresh(nil)
+	if err != nil {
+		return nil, err
+	}
+	return cached.parsed.session.Messages, nil
+}
+
 func (src source) refresh(old *cachedFile) (*cachedFile, error) {
 	info, err := os.Stat(src.path)
 	if err != nil {
@@ -90,16 +125,22 @@ func (src source) refresh(old *cachedFile) (*cachedFile, error) {
 	}
 
 	next := &cachedFile{info: info}
-	if src.agent == "gemini" && strings.HasSuffix(strings.ToLower(src.path), ".json") {
-		rows, err := geminiLegacy(file)
+	if strings.HasSuffix(strings.ToLower(src.path), ".json") && (src.agent == "gemini" || src.agent == "cline" || src.agent == "cline-vscode" || src.agent == "roo") {
+		var rows []record
+		if src.agent == "gemini" {
+			rows, err = geminiLegacy(file)
+			rows = geminiMessages(rows)
+		} else {
+			rows, err = src.readTask(file)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("%s: read Gemini JSON: %w", src.path, err)
+			return nil, fmt.Errorf("%s: read JSON: %w", src.path, err)
 		}
 		current, err := os.Stat(src.path)
 		if err != nil || !sameSnapshot(info, current) {
 			return nil, fmt.Errorf("%s: file changed during scan", src.path)
 		}
-		next.parsed = src.buildSession(geminiMessages(rows), info.ModTime(), recordActivity{})
+		next.parsed = src.buildSession(rows, info.ModTime(), recordActivity{})
 		return next, nil
 	}
 	sum := sha256.New().(prefixHash)

@@ -41,7 +41,7 @@ func TestUsageIncludesOnlyKnoooCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	a.recordUsage("local", "当前连接", distill.Usage{Model: "m", Known: true, Input: 8, Output: 2})
+	a.recordUsage(usageOther, "local", "当前连接", false, distill.Usage{Model: "m", Known: true, Input: 8, Output: 2})
 	_, err = a.db.Exec(`INSERT INTO model_usage(occurred_at, connection_id, connection_name, model, metered, input, output, cache_read, cache_write, total, external_id)
 VALUES(unixepoch(), 'magpie-history-old', '旧导入记录', 'm', 1, 100, 20, 0, 0, 120, 'imported')`)
 	if err != nil {
@@ -65,7 +65,7 @@ func TestUsageTrendMatchesLedger(t *testing.T) {
 	midnight := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, today.Location())
 	add := func(at time.Time, total any, reported any) {
 		t.Helper()
-		if _, err := a.db.Exec(insertUsage, at.Unix(), "a", "A", "m", false, 0, 0, 0, 0, total, reported, nil); err != nil {
+		if _, err := a.db.Exec(insertUsage, usageOther, false, at.Unix(), "a", "A", "m", false, 0, 0, 0, 0, total, reported, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -131,7 +131,7 @@ func TestUsageTrendEndsAtLocalMidnight(t *testing.T) {
 	start := time.Date(2026, 4, 5, 0, 0, 0, 0, loc)
 	end := start.AddDate(0, 0, 1) // Clocks moved back by 30 minutes.
 	for _, at := range []time.Time{end.Add(-time.Second), end} {
-		if _, err := a.db.Exec(insertUsage, at.Unix(), "a", "A", "m", false, 0, 0, 0, 0, 1, nil, nil); err != nil {
+		if _, err := a.db.Exec(insertUsage, usageOther, false, at.Unix(), "a", "A", "m", false, 0, 0, 0, 0, 1, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -153,12 +153,12 @@ func TestUsagePricingAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	zero, billed, catalog := 0.0, 0.23, 0.013
-	a.recordUsage("a", "旧连接名", distill.Usage{Model: "same", Known: true, Input: 100, Output: 30, CacheRead: 20, CacheWrite: 10, CatalogUSD: &catalog})
-	a.recordUsage("a", "连接 A", distill.Usage{Model: "same", Known: true, Input: 10, Output: 1})
-	a.recordUsage("a", "连接 A", distill.Usage{Model: "same", Known: true, Input: 999, ReportedUSD: &billed, CatalogUSD: &catalog})
-	a.recordUsage("a", "连接 A", distill.Usage{Model: "same", ReportedUSD: &zero})
-	a.recordUsage("a", "连接 A", distill.Usage{Model: "same", TotalKnown: true, Total: 7})
-	a.recordUsage("b", "连接 B", distill.Usage{Model: "same", Known: true, Input: 7, Output: 3})
+	a.recordUsage(usageOther, "a", "旧连接名", false, distill.Usage{Model: "same", Known: true, Input: 100, Output: 30, CacheRead: 20, CacheWrite: 10, CatalogUSD: &catalog})
+	a.recordUsage(usageOther, "a", "连接 A", false, distill.Usage{Model: "same", Known: true, Input: 10, Output: 1})
+	a.recordUsage(usageOther, "a", "连接 A", false, distill.Usage{Model: "same", Known: true, Input: 999, ReportedUSD: &billed, CatalogUSD: &catalog})
+	a.recordUsage(usageOther, "a", "连接 A", false, distill.Usage{Model: "same", ReportedUSD: &zero})
+	a.recordUsage(usageOther, "a", "连接 A", false, distill.Usage{Model: "same", TotalKnown: true, Total: 7})
+	a.recordUsage(usageOther, "b", "连接 B", false, distill.Usage{Model: "same", Known: true, Input: 7, Output: 3})
 	const pricePath = "/api/usage/price"
 	const fullCNY = `{"connectionId":"a","model":"same","price":{"currency":"CNY","input":2,"output":3,"cacheRead":0.5,"cacheWrite":5}}`
 	usageRequest(t, a, "POST", pricePath, fullCNY, 200)
@@ -221,7 +221,7 @@ func TestUsageCalendarWindowsAndParallelRequests(t *testing.T) {
 	now := time.Now()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	for _, date := range []time.Time{today.Add(-time.Second), today.AddDate(0, 0, -6), today.AddDate(0, 0, -6).Add(-time.Second), today.AddDate(0, 0, -30)} {
-		if _, err := a.db.Exec(insertUsage, date.Unix(), "a", "A", "m", false, 0, 0, 0, 0, 0, nil, nil); err != nil {
+		if _, err := a.db.Exec(insertUsage, usageOther, false, date.Unix(), "a", "A", "m", false, 0, 0, 0, 0, 0, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -230,7 +230,7 @@ func TestUsageCalendarWindowsAndParallelRequests(t *testing.T) {
 		writes.Add(1)
 		go func() {
 			defer writes.Done()
-			a.recordUsage("a", "A", distill.Usage{Model: "m", Known: true, Input: 1, Output: 2})
+			a.recordUsage(usageOther, "a", "A", false, distill.Usage{Model: "m", Known: true, Input: 1, Output: 2})
 		}()
 	}
 	writes.Wait()
@@ -306,8 +306,8 @@ func TestUsageAutomaticPricesForExistingLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := distill.Usage{Model: profile.Model, Known: true, Input: 1000000, Output: 100000, CacheRead: 100000}
-	a.recordUsage(id, profile.Name, u)
-	a.recordUsage(id, profile.Name, distill.Usage{Model: profile.Model, TotalKnown: true, Total: 7})
+	a.recordUsage(usageOther, id, profile.Name, false, u)
+	a.recordUsage(usageOther, id, profile.Name, false, distill.Usage{Model: profile.Model, TotalKnown: true, Total: 7})
 	// Two connections to the same model must retain their own prices and currency.
 	relay := profile
 	relay.BaseURL = "https://api.minimaxi.com.example/v1"
@@ -315,7 +315,7 @@ func TestUsageAutomaticPricesForExistingLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.meterConnection(relay, &relayConfig)
+	a.meterConnection(relay, &relayConfig, usageOther)
 	relayConfig.OnUsage(u)
 	billed, catalog := .31, .29
 	u.ReportedUSD = &billed
@@ -406,8 +406,8 @@ func TestUsageConnectionFilterTrendCostAndSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	reported := 0.5
-	a.recordUsage("conn-usd", "OpenRouter", distill.Usage{Model: "openai/gpt-4o", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
-	a.recordUsage("conn-cn", "阿里云百炼", distill.Usage{Model: "qwen-plus", Known: true, Input: 1000000, Output: 0})
+	a.recordUsage(usageOther, "conn-usd", "OpenRouter", false, distill.Usage{Model: "openai/gpt-4o", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
+	a.recordUsage(usageOther, "conn-cn", "阿里云百炼", false, distill.Usage{Model: "qwen-plus", Known: true, Input: 1000000, Output: 0})
 
 	// Update FX settings and verify persistence
 	usageRequest(t, a, "POST", "/api/usage/settings", `{"displayCurrency":"CNY","usdToCny":7.35}`, http.StatusOK)
@@ -506,7 +506,7 @@ func TestUsageBudgetHealthAndGuard(t *testing.T) {
 
 	// Record $0.50 -> ¥3.60 (36%) -> green.
 	reported := 0.50
-	a.recordUsage("ds-1", "DeepSeek", distill.Usage{Model: "deepseek-chat", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
+	a.recordUsage(usageReview, "ds-1", "DeepSeek", false, distill.Usage{Model: "deepseek-chat", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
 	if err := json.Unmarshal(usageRequest(t, a, "GET", "/api/usage/budget", "", http.StatusOK), &budget); err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +515,7 @@ func TestUsageBudgetHealthAndGuard(t *testing.T) {
 	}
 
 	// Record another $0.50 -> ¥7.20 (72%) -> yellow.
-	a.recordUsage("ds-1", "DeepSeek", distill.Usage{Model: "deepseek-chat", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
+	a.recordUsage(usageReview, "ds-1", "DeepSeek", false, distill.Usage{Model: "deepseek-chat", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
 	if err := json.Unmarshal(usageRequest(t, a, "GET", "/api/usage/budget", "", http.StatusOK), &budget); err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +524,7 @@ func TestUsageBudgetHealthAndGuard(t *testing.T) {
 	}
 
 	// Record another $0.50 -> ¥10.80 (108%) -> red & exceeded.
-	a.recordUsage("ds-1", "DeepSeek", distill.Usage{Model: "deepseek-chat", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
+	a.recordUsage(usageReview, "ds-1", "DeepSeek", false, distill.Usage{Model: "deepseek-chat", Known: true, Input: 1000, Output: 500, ReportedUSD: &reported})
 	if err := json.Unmarshal(usageRequest(t, a, "GET", "/api/usage/budget", "", http.StatusOK), &budget); err != nil {
 		t.Fatal(err)
 	}

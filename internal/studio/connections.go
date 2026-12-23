@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,61 +23,127 @@ import (
 	"github.com/xiejun23/Knooo/internal/distill"
 )
 
+const maxConnectionRequestBytes = 1 << 20
+
 type modelConnection struct {
-	ID              string `json:"id"`
-	Preset          string `json:"preset"`
-	Icon            string `json:"icon,omitempty"`
-	GatewayAPI      string `json:"gatewayApi,omitempty"`
-	APIProtocol     string `json:"apiProtocol,omitempty"`
-	Name            string `json:"name"`
-	BaseURL         string `json:"baseUrl"`
-	Model           string `json:"model"`
-	Ready           bool   `json:"ready"`
-	HasKey          bool   `json:"hasKey,omitempty"`
-	Disabled        bool   `json:"disabled,omitempty"`
-	ReasoningEffort string  `json:"reasoningEffort,omitempty"`
-	InputBudget     int     `json:"inputBudget"`
-	OutputBudget    int     `json:"outputBudget"`
-	BillingMode     string  `json:"billingMode,omitempty"`
-	PlanName        string  `json:"planName,omitempty"`
-	PlanPrice       float64 `json:"planPrice,omitempty"`
-	PlanCurrency    string  `json:"planCurrency,omitempty"`
+	ID              string            `json:"id"`
+	Preset          string            `json:"preset"`
+	Icon            string            `json:"icon,omitempty"`
+	IconOverride    string            `json:"iconOverride,omitempty"`
+	Subscription    string            `json:"subscription,omitempty"`
+	GatewayAPI      string            `json:"gatewayApi,omitempty"`
+	APIProtocol     string            `json:"apiProtocol,omitempty"`
+	Name            string            `json:"name"`
+	BaseURL         string            `json:"baseUrl"`
+	OtherEndpoints  map[string]string `json:"otherEndpoints,omitempty"`
+	Model           string            `json:"model"`
+	SelectedModels  []distill.Model   `json:"selectedModels,omitempty"`
+	CatalogSize     *int              `json:"catalogSize,omitempty"`
+	Ready           bool              `json:"ready"`
+	HasKey          bool              `json:"hasKey,omitempty"`
+	KeyHint         string            `json:"keyHint,omitempty"`
+	Disabled        bool              `json:"disabled,omitempty"`
+	ReasoningEffort string            `json:"reasoningEffort,omitempty"`
+	InputBudget     int               `json:"inputBudget"`
+	OutputBudget    int               `json:"outputBudget"`
+	BillingMode     string            `json:"billingMode,omitempty"`
+	PlanName        string            `json:"planName,omitempty"`
+	PlanPrice       float64           `json:"planPrice,omitempty"`
+	PlanCurrency    string            `json:"planCurrency,omitempty"`
 }
 
 type connectionPreset struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	BaseURL  string `json:"baseUrl"`
-	Protocol string `json:"-"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	BaseURL      string `json:"baseUrl"`
+	Protocol     string `json:"-"`
+	DefaultModel string `json:"defaultModel,omitempty"`
 }
 
 const magpieBase = "http://127.0.0.1:3425/v1"
 const ccSwitchBase = "http://127.0.0.1:15721/v1"
 
 var connectionPresets = []connectionPreset{
-	{"gateway", "本地网关", "", "gateway"},
-	{"openai", "OpenAI", "https://api.openai.com/v1", "openai"},
-	{"anthropic", "Anthropic", "https://api.anthropic.com/v1", "anthropic"},
-	{"gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini"},
-	{"deepseek", "DeepSeek", "https://api.deepseek.com", "compatible"},
-	{"dashscope", "阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1", "compatible"},
-	{"volcengine", "火山引擎豆包", "https://ark.cn-beijing.volces.com/api/v3", "compatible"},
-	{"moonshot", "Kimi", "https://api.moonshot.cn/v1", "compatible"},
-	{"minimax", "MiniMax", "https://api.minimaxi.com/v1", "compatible"},
-	{"zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "compatible"},
-	{"grok", "xAI Grok", "https://api.x.ai/v1", "compatible"},
-	{"mistral", "Mistral", "https://api.mistral.ai/v1", "compatible"},
-	{"openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "compatible"},
-	{"siliconflow", "硅基流动", "https://api.siliconflow.cn/v1", "compatible"},
-	{"groq", "Groq", "https://api.groq.com/openai/v1", "compatible"},
-	{"together", "Together AI", "https://api.together.xyz/v1", "compatible"},
-	{"oneapi", "OneAPI / NewAPI", "", "compatible"},
-	{"compatible", "OpenAI 兼容服务", "", "compatible"},
+	{"gateway", "本地网关", "", "gateway", ""},
+	{"anthropic", "Anthropic", "https://api.anthropic.com/v1", "anthropic", "claude-haiku-4-5"},
+	{"openai", "OpenAI", "https://api.openai.com/v1", "openai", "gpt-4.1-mini"},
+	{"gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini", "gemini-flash-latest"},
+	{"vertexai", "Vertex AI", "https://aiplatform.googleapis.com/v1/publishers/google", "gemini", ""},
+	{"deepseek", "DeepSeek", "https://api.deepseek.com", "compatible", "deepseek-flash"},
+	{"grok", "xAI", "https://api.x.ai/v1", "compatible", ""},
+	{"meta", "Meta", "https://api.meta.ai/v1", "compatible", ""},
+	{"moonshot", "Kimi", "https://api.moonshot.cn/v1", "compatible", ""},
+	{"kimi-code", "Kimi Code", "https://api.kimi.com/coding/v1", "compatible", "k3.1-pro"},
+	{"zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "compatible", ""},
+	{"zai", "Z.ai", "https://api.z.ai/api/paas/v4", "compatible", "glm-5.4"},
+	{"minimax", "MiniMax", "https://api.minimaxi.com/v1", "compatible", ""},
+	{"zai-coding", "GLM Coding Plan", "https://api.z.ai/api/coding/paas/v4", "compatible", "glm-4.7"},
+	{"stepfun", "阶跃星辰", "https://api.stepfun.com/v1", "compatible", ""},
+	{"xiaomimimo", "小米 MiMo", "https://api.xiaomimimo.com/v1", "compatible", ""},
+	{"longcat", "美团 LongCat", "https://api.longcat.chat/openai/v1", "compatible", ""},
+	{"baiducloud", "百度千帆", "https://qianfan.baidubce.com/v2", "compatible", ""},
+	{"tencentcloud", "腾讯云 TokenHub", "https://tokenhub.tencentmaas.com/v1", "compatible", ""},
+	{"huaweicloud", "华为云 MaaS", "https://api.modelarts-maas.com/openai/v1", "compatible", ""},
+	{"volcengine", "火山引擎豆包", "https://ark.cn-beijing.volces.com/api/v3", "compatible", ""},
+	{"dashscope", "阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1", "compatible", "qwen-plus"},
+	{"mistral", "Mistral", "https://api.mistral.ai/v1", "compatible", "mistral-small-latest"},
+	{"ollama-cloud", "Ollama Cloud", "https://ollama.com/v1", "compatible", ""},
+	{"nousresearch", "Nous Research", "https://inference-api.nousresearch.com/v1", "compatible", ""},
+	{"openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "compatible", ""},
+	{"vercel", "Vercel AI Gateway", "https://ai-gateway.vercel.sh/v1", "compatible", ""},
+	{"gmicloud", "GMI Cloud", "https://api.gmi-serving.com/v1", "compatible", ""},
+	{"nebius", "Nebius", "https://api.tokenfactory.nebius.com/v1", "compatible", ""},
+	{"synthetic", "Synthetic", "https://api.synthetic.new/openai/v1", "compatible", ""},
+	{"opencode", "OpenCode Zen", "https://opencode.ai/zen/v1", "compatible", ""},
+	{"fireworks", "Fireworks AI", "https://api.fireworks.ai/inference/v1", "compatible", ""},
+	{"siliconflow", "硅基流动", "https://api.siliconflow.cn/v1", "compatible", ""},
+	{"groq", "Groq", "https://api.groq.com/openai/v1", "compatible", ""},
+	{"together", "Together AI", "https://api.together.xyz/v1", "compatible", ""},
+	{"deepinfra", "DeepInfra", "https://api.deepinfra.com/v1/openai", "compatible", ""},
+	{"cerebras", "Cerebras", "https://api.cerebras.ai/v1", "compatible", "qwen-3.8-27b"},
+	{"nvidia", "NVIDIA NIM", "https://integrate.api.nvidia.com/v1", "compatible", ""},
+	{"modelscope", "魔搭 ModelScope", "https://api-inference.modelscope.cn/v1", "compatible", ""},
+	{"aihubmix", "AiHubMix", "https://aihubmix.com/v1", "compatible", ""},
+	{"ai302", "302.AI", "https://api.302.ai/v1", "compatible", ""},
+	{"cherryin", "CherryIN", "https://open.cherryin.ai/v1", "compatible", ""},
+	{"oneapi", "OneAPI / NewAPI", "", "compatible", ""},
+	{"compatible", "OpenAI 兼容服务", "", "compatible", ""},
 }
 
 var connectionID = regexp.MustCompile(`^[A-Z2-7]{26}$`)
-var connectionIcon = regexp.MustCompile(`^(generic|openai|claude|gemini|deepseek|qwen|kimi|minimax|zhipu|mistral|openrouter|grok|magpie|ccswitch|ollama|lmstudio|siliconflow)$`)
+var connectionIcons = strings.Fields(`
+	ai21 ai302 ai360 aiand aigocode aihubmix alibaba alibabacloud anthropic antigravity anyscale aws
+	azure azureai baichuan baidu baiducloud bailian baseten bedrock burncloud bytedance ccswitch
+	cerebras chatglm cherryin chutes claude claudecode cline cloudflare codebuddy codex cohere cometapi
+	commandcode copilot coze cursor deepinfra deepmind deepseek doubao featherless fireworks friendli
+	gemini geminicli gemma generic giteeai github githubcopilot glama gmicloud google gpustack grok groq
+	huawei huaweicloud huggingface hunyuan hyperbolic iflytekcloud inference infinigence internlm jina
+	kilo kilocode kimi kling lambda leptonai liquid llamacpp llmapi lmstudio longcat magnitude magpie
+	meta metaai microsoft mimocode minimax mistral mlx-serve modelscope monica moonshot morph nebius
+	newapi nousresearch nova novita nvidia ollama omlx openai opencode openrouter openwebui parasail
+	perplexity phala pipellm poe ppio qiniu qwen reka replicate roocode sambanova sensenova siliconflow
+	snowflake sophnet spark stepfun straico strata submodel synthetic targon teleai tencent tencentcloud
+	tiangong together typesafe upstage venice vercel vertexai vllm volcengine voyage wenxin windsurf
+	workersai xai xiaomimimo xinference yi yuanbao yylx zai zenmux zeroone zhipu
+`)
 var validReasoningEffort = regexp.MustCompile(`^(|none|low|medium|high)$`)
+
+// Magpie exposes each signed-in provider as the owner of its gateway models.
+type gatewaySubscription struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Icon string `json:"icon"`
+	API  string `json:"api"`
+}
+
+var gatewaySubscriptions = []gatewaySubscription{
+	{"claude", "Claude", "claude", "chat"},
+	{"codex", "ChatGPT", "openai", "responses"},
+	{"chatgpt-api", "ChatGPT API", "openai", "responses"},
+	{"copilot", "Copilot", "githubcopilot", "chat"},
+	{"gemini", "Gemini CLI", "geminicli", "chat"},
+	{"cursor", "Cursor", "cursor", "chat"},
+}
 
 type connectionKeys struct {
 	sync.Mutex
@@ -91,8 +159,8 @@ func (profile modelConnection) config(key string) (distill.Config, bool) {
 				base = preset.BaseURL
 			}
 			protocol := preset.Protocol
-			if preset.ID == "gateway" && profile.GatewayAPI == "responses" {
-				protocol = "gateway-responses"
+			if preset.ID == "gateway" && profile.GatewayAPI != "chat" {
+				protocol = "gateway-" + profile.GatewayAPI
 			}
 			if preset.ID != "gateway" {
 				switch profile.APIProtocol {
@@ -117,6 +185,14 @@ func (profile modelConnection) config(key string) (distill.Config, bool) {
 	return distill.Config{}, false
 }
 
+// Only an explicitly entered custom address can opt into local gateway handling.
+func (profile modelConnection) normalizeDraft() modelConnection {
+	if profile.Preset == "compatible" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(profile.BaseURL)), "http://") {
+		profile.Preset, profile.GatewayAPI, profile.APIProtocol = "gateway", profile.APIProtocol, ""
+	}
+	return profile.normalize()
+}
+
 func (profile modelConnection) normalize() modelConnection {
 	if profile.Preset == "magpie" {
 		profile.Preset, profile.Icon = "gateway", "magpie"
@@ -132,7 +208,15 @@ func (profile modelConnection) normalize() modelConnection {
 
 func (profile modelConnection) validatedConfig(key string) (distill.Config, error) {
 	profile = profile.normalize()
-	if profile.Preset == "gateway" && profile.GatewayAPI != "chat" && profile.GatewayAPI != "responses" {
+	if profile.Subscription != "" {
+		known := slices.ContainsFunc(gatewaySubscriptions, func(sub gatewaySubscription) bool {
+			return sub.ID == profile.Subscription
+		})
+		if !known || profile.Preset != "gateway" {
+			return distill.Config{}, errors.New("请选择有效的本机网关订阅")
+		}
+	}
+	if profile.Preset == "gateway" && !validEndpointProtocol(profile.GatewayAPI) {
 		return distill.Config{}, errors.New("请选择网关 API 协议")
 	}
 	if !validReasoningEffort.MatchString(profile.ReasoningEffort) {
@@ -155,6 +239,32 @@ func (profile modelConnection) validatedConfig(key string) (distill.Config, erro
 	return config, err
 }
 
+func (profile *modelConnection) normalizeSelectedModels() error {
+	if len(profile.SelectedModels) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(profile.SelectedModels))
+	models := profile.SelectedModels[:0]
+	for _, model := range profile.SelectedModels {
+		model.ID = strings.TrimSpace(model.ID)
+		if model.ID == "" || len(model.ID) > 240 || strings.ContainsAny(model.ID, "\r\n") {
+			return errors.New("请检查已选模型 ID")
+		}
+		if model.ContextWindow < 0 || model.MaxOutputTokens < 0 {
+			return errors.New("请检查模型上下文和输出上限")
+		}
+		if !seen[model.ID] {
+			seen[model.ID] = true
+			models = append(models, model)
+		}
+	}
+	if !seen[profile.Model] {
+		return errors.New("请从已选模型中指定默认模型")
+	}
+	profile.SelectedModels = models
+	return nil
+}
+
 func magpieDefaultBase() string {
 	dir := os.Getenv("XDG_CONFIG_HOME")
 	if dir == "" {
@@ -172,20 +282,6 @@ func magpieDefaultBase() string {
 		return "http://127.0.0.1:" + strconv.Itoa(settings.Port) + "/v1"
 	}
 	return magpieBase
-}
-
-// reusableKey is called while the key store is locked.
-func (a *app) reusableKey(id string, preset string, current distill.Config) string {
-	previous, found := a.loadSavedModelConnection(id)
-	if !found || !sameKeyBinding(previous, preset, current) {
-		return ""
-	}
-	return a.savedModelKey(previous, current)
-}
-
-func sameKeyBinding(previous modelConnection, preset string, current distill.Config) bool {
-	config, err := previous.validatedConfig("")
-	return err == nil && previous.Preset == preset && config.BaseURL == current.BaseURL && config.Provider == current.Provider
 }
 
 func (a *app) modelConnections(w http.ResponseWriter, _ *http.Request) {
@@ -208,8 +304,15 @@ func (a *app) modelConnections(w http.ResponseWriter, _ *http.Request) {
 		}
 		profile = profile.normalize()
 		config, configErr := profile.validatedConfig("")
-		profile.HasKey = a.keys.values[profile.ID] != "" ||
-			(configErr == nil && a.unlockModelKey(profile, config, secret) != "")
+		key := a.keys.values[profile.ID]
+		if key == "" && configErr == nil {
+			key = a.unlockModelKey(profile, config, secret)
+		}
+		profile.HasKey = key != ""
+		profile.KeyHint = ""
+		if chars := []rune(key); len(chars) >= 16 {
+			profile.KeyHint = string(chars[:3]) + "…" + string(chars[len(chars)-4:])
+		}
 		profile.Ready = !profile.Disabled && (profile.Preset == "gateway" || profile.HasKey)
 		profile.InputBudget, profile.OutputBudget, _ = distill.Budgets(profile.InputBudget, profile.OutputBudget)
 		profiles = append(profiles, profile)
@@ -222,11 +325,14 @@ func (a *app) modelConnections(w http.ResponseWriter, _ *http.Request) {
 		profiles = demoProfiles()
 	}
 	jsonReply(w, map[string]any{
-		"profiles": profiles, "presets": connectionPresets,
+		"profiles": profiles, "presets": connectionPresets, "subscriptions": gatewaySubscriptions,
 		"gatewayExamples": []map[string]string{
 			{"name": "Ollama", "baseUrl": "http://127.0.0.1:11434/v1", "api": "chat", "icon": "ollama"},
 			{"name": "LM Studio", "baseUrl": "http://127.0.0.1:1234/v1", "api": "chat", "icon": "lmstudio"},
-			{"name": "vLLM 本地", "baseUrl": "http://127.0.0.1:8000/v1", "api": "chat", "icon": "generic"},
+			{"name": "vLLM", "baseUrl": "http://127.0.0.1:8000/v1", "api": "chat", "icon": "vllm"},
+			{"name": "llama.cpp", "baseUrl": "http://127.0.0.1:8080/v1", "api": "chat", "icon": "llamacpp"},
+			{"name": "MLX Serve", "baseUrl": "http://127.0.0.1:11234/v1", "api": "chat", "icon": "mlx-serve"},
+			{"name": "GPUStack", "baseUrl": "http://127.0.0.1/v1", "api": "chat", "icon": "gpustack"},
 			{"name": "Magpie", "baseUrl": magpieDefaultBase(), "api": "chat", "icon": "magpie"},
 			{"name": "CC Switch", "baseUrl": ccSwitchBase, "api": "responses", "icon": "ccswitch"},
 		},
@@ -251,6 +357,13 @@ func (a *app) readSavedModelConnection(id string) (modelConnection, error) {
 	return profile.normalize(), nil
 }
 
+func (a *app) modelConnectionChanged(id string) {
+	if current, err := a.reviewModel(); err != nil || current == id {
+		a.wakeReview(true)
+	}
+	a.observerConnectionChanged(id)
+}
+
 func (a *app) setModelConnection(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		modelConnection
@@ -258,14 +371,14 @@ func (a *app) setModelConnection(w http.ResponseWriter, r *http.Request) {
 		Remove   bool   `json:"remove"`
 		ClearKey bool   `json:"clearKey"`
 	}
-	if !decode(w, r, &body) {
+	if !decodeLimited(w, r, &body, maxConnectionRequestBytes) {
 		return
 	}
 	if a.demo {
 		http.Error(w, "演示工作区无法保存模型连接", 400)
 		return
 	}
-	profile := body.modelConnection.normalize()
+	profile := body.modelConnection.normalizeDraft()
 	if profile.ID != "" && !connectionID.MatchString(profile.ID) {
 		http.Error(w, "模型连接 ID 无效", 400)
 		return
@@ -282,7 +395,7 @@ func (a *app) setModelConnection(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		delete(a.keys.values, profile.ID)
-		a.wakeReview(true)
+		a.modelConnectionChanged(profile.ID)
 		target := profile
 		if found {
 			target = existing
@@ -307,6 +420,10 @@ func (a *app) setModelConnection(w http.ResponseWriter, r *http.Request) {
 
 // The caller holds a.keys for a consistent profile and key update.
 func (a *app) saveModelConnection(profile modelConnection, apiKey string, clearKey bool, importSource string) (modelConnection, int, error) {
+	profile.KeyHint = ""
+	if profile.CatalogSize != nil && *profile.CatalogSize < 0 {
+		return profile, 400, errors.New("模型数量无效")
+	}
 	profile.Name = strings.TrimSpace(profile.Name)
 	profile.Model = strings.TrimSpace(profile.Model)
 	profile.BaseURL = strings.TrimRight(strings.TrimSpace(profile.BaseURL), "/")
@@ -338,15 +455,22 @@ func (a *app) saveModelConnection(profile modelConnection, apiKey string, clearK
 	} else {
 		profile.APIProtocol = ""
 	}
-	if profile.Icon != "" && !connectionIcon.MatchString(profile.Icon) {
+	if (profile.Icon != "" && !slices.Contains(connectionIcons, profile.Icon)) ||
+		(profile.IconOverride != "" && !slices.Contains(connectionIcons, profile.IconOverride)) {
 		return profile, 400, errors.New("请选择有效的连接图标")
 	}
 	if profile.Name == "" || len(profile.Name) > 200 || len(profile.Model) > 240 || len(profile.BaseURL) > 500 || len(apiKey) > 4096 {
 		return profile, 400, errors.New("请检查连接名称、模型 ID、API 地址和密钥")
 	}
+	if err := profile.normalizeSelectedModels(); err != nil {
+		return profile, 400, err
+	}
 	keyInput := strings.TrimSpace(apiKey)
 	key := keyInput
 	config, err := profile.validatedConfig(key)
+	if err == nil {
+		err = profile.normalizeOtherEndpoints(config)
+	}
 	if err != nil {
 		a.recordEvent(platformEvent{
 			Area:    "model",
@@ -361,17 +485,20 @@ func (a *app) saveModelConnection(profile modelConnection, apiKey string, clearK
 		return profile, 500, errors.New("无法读取已保存的模型连接")
 	}
 	existed := err == nil
-	keepKey := !clearKey && key == "" && existed && sameKeyBinding(previous, profile.Preset, config)
+	keepKey := false
 	if clearKey {
 		key = ""
-	} else if keepKey && a.data == "" {
-		key = a.keys.values[profile.ID]
+	} else if key == "" && existed && previous.Preset == profile.Preset {
+		key, keepKey, err = a.keyForEndpointEdit(previous, profile, config)
+		if err != nil {
+			return profile, 400, err
+		}
 	}
 	profile.BaseURL, profile.Ready, profile.HasKey = config.BaseURL, false, false
 	profile.InputBudget, profile.OutputBudget = config.InputBudget, config.OutputBudget
 	var secret []byte
 	if a.data != "" && key != "" {
-		secret, err = protectModelKey(a.data, []byte(key), modelKeyBinding(profile, config), false)
+		secret, err = protectModelKey(a.data, []byte(key), modelSecretBinding(profile, config), false)
 		if err != nil {
 			return profile, 500, errors.New("无法加密保存 API 密钥")
 		}
@@ -379,12 +506,12 @@ func (a *app) saveModelConnection(profile modelConnection, apiKey string, clearK
 	if err := a.writeModelConnection(profile, secret, false, keepKey); err != nil {
 		return profile, 500, errors.New("无法保存模型连接")
 	}
-	if a.data == "" {
-		a.keys.values[profile.ID] = key
-	} else if keepKey {
+	if keepKey {
 		key = a.savedModelKey(profile, config)
+	} else if a.data == "" {
+		a.keys.values[profile.ID] = key
 	}
-	a.wakeReview(true)
+	a.modelConnectionChanged(profile.ID)
 	profile.HasKey = key != ""
 	profile.Ready = !profile.Disabled && (profile.Preset == "gateway" || profile.HasKey)
 
@@ -410,7 +537,9 @@ func (a *app) saveModelConnection(profile modelConnection, apiKey string, clearK
 			previous.APIProtocol == profile.APIProtocol &&
 			previous.GatewayAPI == profile.GatewayAPI &&
 			previous.BaseURL == profile.BaseURL &&
+			maps.Equal(previous.OtherEndpoints, profile.OtherEndpoints) &&
 			previous.Model == profile.Model &&
+			slices.Equal(previous.SelectedModels, profile.SelectedModels) &&
 			previous.InputBudget == profile.InputBudget &&
 			previous.OutputBudget == profile.OutputBudget &&
 			keyInput == "" && !clearKey
@@ -436,6 +565,14 @@ func (a *app) saveModelConnection(profile modelConnection, apiKey string, clearK
 }
 
 func (a *app) connectionConfig(id string) (distill.Config, error) {
+	return a.connectionModelConfig(id, "")
+}
+
+func (a *app) connectionModelConfig(id, model string) (distill.Config, error) {
+	return a.taskModelConfig(id, model, usageOther)
+}
+
+func (a *app) taskModelConfig(id, model string, purpose usagePurpose) (distill.Config, error) {
 	if !connectionID.MatchString(id) {
 		return distill.Config{}, errors.New("模型连接 ID 无效")
 	}
@@ -454,6 +591,12 @@ func (a *app) connectionConfig(id string) (distill.Config, error) {
 	if profile.Disabled {
 		return distill.Config{}, errors.New("该供应商已停用，请先在「本机设置」中启用")
 	}
+	if model != "" && model != profile.Model {
+		if !slices.ContainsFunc(profile.SelectedModels, func(m distill.Model) bool { return m.ID == model }) {
+			return distill.Config{}, errors.New("该模型已不在供应商的已选模型中，请重新选择模型")
+		}
+		profile.Model = model
+	}
 	config, err := profile.validatedConfig("")
 	if err != nil {
 		return distill.Config{}, err
@@ -466,7 +609,7 @@ func (a *app) connectionConfig(id string) (distill.Config, error) {
 	if err != nil {
 		return distill.Config{}, err
 	}
-	a.meterConnection(profile, &config)
+	a.meterConnection(profile, &config, purpose)
 	return config, nil
 }
 
@@ -474,7 +617,7 @@ func usageConnectionID(profile modelConnection, config distill.Config) string {
 	return fmt.Sprintf("%x", sha256.Sum256(modelKeyBinding(profile, config)))
 }
 
-func (a *app) meterConnection(profile modelConnection, config *distill.Config) {
+func (a *app) meterConnection(profile modelConnection, config *distill.Config, purpose usagePurpose) {
 	if config.IsGateway() {
 		config.MagpiePrices = &distill.MagpiePrices{}
 	}
@@ -492,8 +635,9 @@ func (a *app) meterConnection(profile modelConnection, config *distill.Config) {
 	if profile.ID == "" {
 		name += "（未保存连接）"
 	}
+	free := isLocalFreeConnection(profile)
 	config.OnUsage = func(usage distill.Usage) {
-		a.recordUsage(id, name, usage)
+		a.recordUsage(purpose, id, name, free, usage)
 	}
 }
 
@@ -517,7 +661,7 @@ func (a *app) providerModels(w http.ResponseWriter, r *http.Request) {
 		APIKey string `json:"apiKey"`
 		Test   bool   `json:"test"`
 	}
-	if !decode(w, r, &body) {
+	if !decodeLimited(w, r, &body, maxConnectionRequestBytes) {
 		return
 	}
 	if a.demo {
@@ -526,7 +670,7 @@ func (a *app) providerModels(w http.ResponseWriter, r *http.Request) {
 	}
 	var config distill.Config
 	var err error
-	logProfile := body.modelConnection.normalize()
+	logProfile := body.modelConnection.normalizeDraft()
 	switch {
 	case body.Preset == "":
 		a.keys.Lock()
@@ -540,10 +684,10 @@ func (a *app) providerModels(w http.ResponseWriter, r *http.Request) {
 	case len(body.Name) > 200 || len(body.Model) > 240 || len(body.BaseURL) > 500 || len(body.APIKey) > 4096:
 		err = errors.New("请检查模型 ID、API 地址和密钥")
 	default:
-		config, err = body.modelConnection.validatedConfig(strings.TrimSpace(body.APIKey))
+		config, err = logProfile.validatedConfig(strings.TrimSpace(body.APIKey))
 		if err == nil && config.APIKey == "" {
 			a.keys.Lock()
-			config.APIKey = a.reusableKey(body.ID, body.modelConnection.normalize().Preset, config)
+			config.APIKey = a.reusableKey(body.ID, logProfile.Preset, config)
 			if logProfile.Name == "" {
 				if saved, ok := a.loadSavedModelConnection(body.ID); ok {
 					logProfile.Name = saved.Name
@@ -570,9 +714,9 @@ func (a *app) providerModels(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	if body.Test && strings.TrimSpace(config.Model) != "" {
 		if config.OnUsage == nil {
-			a.meterConnection(logProfile, &config)
+			a.meterConnection(logProfile, &config, usageOther)
 		}
-		if config.MagpiePrices != nil && logProfile.Icon == "magpie" {
+		if config.MagpiePrices != nil && (logProfile.Icon == "magpie" || logProfile.Subscription != "") {
 			selectedModel(ctx, config)
 		}
 		if err := distill.TestModel(ctx, config); err != nil {
@@ -604,6 +748,14 @@ func (a *app) providerModels(w http.ResponseWriter, r *http.Request) {
 		})
 		http.Error(w, err.Error(), 422)
 		return
+	}
+	if source := logProfile.Subscription; source != "" && config.IsGateway() {
+		models = slices.DeleteFunc(models, func(model distill.Model) bool {
+			if model.Owner != "" {
+				return model.Owner != source
+			}
+			return !strings.HasPrefix(model.ID, source+"/")
+		})
 	}
 	resultLine := fmt.Sprintf("结果：返回 %d 个可用模型 · 耗时 %s", len(models), formatDurationBrief(time.Since(started)))
 	if len(models) > 0 {

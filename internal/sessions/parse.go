@@ -49,12 +49,31 @@ type utterance struct {
 	Timestamp json.RawMessage `json:"timestamp"`
 }
 
+func transcriptFormat(agent string) string {
+	switch agent {
+	case "qoder", "qoder-cn":
+		return "claude"
+	case "omp", "openclaw":
+		return "pi"
+	case "codebuddy":
+		return "workbuddy"
+	default:
+		return agent
+	}
+}
+
 func parseRecord(agent string, line []byte, number int) (record, bool) {
 	if number == 1 {
 		line = bytes.TrimPrefix(line, []byte("\xef\xbb\xbf"))
 	}
 	if len(bytes.TrimSpace(line)) == 0 {
 		return record{}, true
+	}
+	if agent == "cursor" {
+		return parseCursor(line, number)
+	}
+	if agent == "kimi" {
+		return parseKimi(line, number)
 	}
 	if agent == "codex" {
 		return parseCodexRecord(line, number)
@@ -92,6 +111,7 @@ func parseRecord(agent string, line []byte, number int) (record, bool) {
 			SessionID string `json:"sessionId"`
 		} `json:"forkedFrom"`
 
+		Title         string `json:"title"`
 		Name          string `json:"name"`
 		ParentSession string `json:"parentSession"`
 	}
@@ -101,7 +121,7 @@ func parseRecord(agent string, line []byte, number int) (record, bool) {
 
 	r := record{kind: e.Type, at: parseTime(e.Timestamp)}
 	var role, text, messageID string
-	switch agent {
+	switch transcriptFormat(agent) {
 	case "claude":
 		r.id, r.cwd = e.SessionID, e.Cwd
 		r.parent = e.ForkedFrom.SessionID
@@ -186,17 +206,38 @@ func parseRecord(agent string, line []byte, number int) (record, bool) {
 		case "assistant.message":
 			role, text, messageID = "assistant", data.Content, firstNonEmpty(data.MessageID, e.ID)
 		}
-	case "pi":
+	case "pi", "droid":
+		if agent == "droid" && e.Type != "message" {
+			if e.Type != "session_start" {
+				return record{}, true
+			}
+			var header struct{ LastCwd, CallingSessionID, Parent string }
+			if json.Unmarshal(line, &header) != nil {
+				return record{}, false
+			}
+			r.kind, r.id, r.cwd = "session", e.ID, firstNonEmpty(e.Cwd, header.LastCwd)
+			r.parent = firstNonEmpty(header.CallingSessionID, header.Parent)
+			if e.Title != "New Session" {
+				r.title = e.Title
+			}
+			return r, true
+		}
 		r.id, r.parent = e.ID, e.ParentID
 		switch e.Type {
 		case "session":
 			r.cwd, r.parent, r.started = e.Cwd, e.ParentSession, r.at
+			r.title = e.Title
+		case "title_change":
+			r.title = e.Title
 		case "session_info":
 			r.title = e.Name
 		case "message":
 			var m utterance
 			if json.Unmarshal(e.Message, &m) == nil {
 				role, text, messageID = m.Role, contentText(m.Content), e.ID
+				if agent == "droid" && role == "user" {
+					text = filteredContentText(m.Content, visiblePrompt)
+				}
 				if r.at.IsZero() {
 					r.at = parseTime(m.Timestamp)
 				}
@@ -375,9 +416,10 @@ func (src source) buildSession(rows []record, modified time.Time, activity recor
 	var nativeID, parent string
 	var recognized bool
 	var titlePriority int
+	format := transcriptFormat(src.agent)
+	hasSessionID := format == "claude" || format == "qwen" || format == "workbuddy"
 	for _, row := range rows {
 		header := row.header()
-		hasSessionID := src.agent == "claude" || src.agent == "qwen" || src.agent == "workbuddy"
 		if header || hasSessionID {
 			nativeID = firstNonEmpty(nativeID, row.id)
 			parent = firstNonEmpty(parent, row.parent)
@@ -406,18 +448,32 @@ func (src source) buildSession(rows []record, modified time.Time, activity recor
 		}
 		recognized = recognized || header || row.message.Line != 0 || row.id != "" && hasSessionID
 	}
-	if !recognized || src.agent == "dsh" && nativeID == "" {
+	needsHeader := src.agent == "dsh" || src.agent == "droid" || src.agent == "omp" || src.agent == "openclaw"
+	if !recognized || needsHeader && nativeID == "" {
 		return candidate{}
 	}
 	if src.agent == "copilot" && nativeID == "" {
 		nativeID = filepath.Base(filepath.Dir(src.path))
 	}
-	if src.agent == "claude" {
+	if src.agent == "cursor" {
+		nativeID = strings.TrimSuffix(filepath.Base(src.path), filepath.Ext(src.path))
+		if s.Cwd == "" {
+			dir := filepath.Dir(src.path)
+			if filepath.Base(dir) != "agent-transcripts" {
+				dir = filepath.Dir(dir)
+			}
+			s.Project = filepath.Base(filepath.Dir(dir))
+		}
+	}
+	if src.agent == "kimi" {
+		nativeID = filepath.Base(kimiSessionDir(src.path))
+	}
+	if format == "claude" {
 		if owner, child := claudeSubagent(src.path); owner != "" {
 			parent, nativeID = owner, owner+"/"+child
 		}
 	}
-	if src.agent == "workbuddy" {
+	if format == "workbuddy" {
 		name := strings.TrimSuffix(filepath.Base(src.path), filepath.Ext(src.path))
 		if dir := filepath.Dir(src.path); filepath.Base(dir) == "subagents" {
 			parent = filepath.Base(filepath.Dir(dir))
@@ -430,12 +486,19 @@ func (src source) buildSession(rows []record, modified time.Time, activity recor
 		nativeID = src.fallbackID()
 	}
 	s.ID = src.agent + ":" + nativeID
-	if src.agent != "pi" && parent != "" && parent != nativeID {
+	if format != "pi" && parent != "" && parent != nativeID {
 		s.ParentID = src.agent + ":" + parent
 	}
 	start, updated := activity.first, activity.last
 	if !headerTime.IsZero() {
 		start = headerTime
+	}
+	if start.IsZero() && src.agent == "kimi" {
+		state := readKimiState(src.path)
+		start, updated = parseTime(state.CreatedAt), parseTime(state.UpdatedAt)
+		if updated.IsZero() {
+			updated = modified
+		}
 	}
 	if start.IsZero() {
 		start = modified
@@ -445,7 +508,7 @@ func (src source) buildSession(rows []record, modified time.Time, activity recor
 	}
 	s.Start, s.Updated = formatTime(start), formatTime(updated)
 
-	if src.agent == "pi" {
+	if format == "pi" {
 		rows = piBranch(rows)
 	}
 	var lastKind string
@@ -455,6 +518,10 @@ func (src source) buildSession(rows []record, modified time.Time, activity recor
 		m := row.message
 		if m.Line == 0 {
 			continue
+		}
+		if m.Timestamp == "" && (src.agent == "cursor" || src.agent == "kimi") {
+			// Some exports omit all message times. Keep them in the session's review window.
+			m.Timestamp = s.Start
 		}
 		if src.agent == "codex" && !paired && len(s.Messages) != 0 && lastKind != row.kind {
 			last := s.Messages[len(s.Messages)-1]
@@ -482,6 +549,9 @@ func (src source) buildSession(rows []record, modified time.Time, activity recor
 		if s.Title == "" && m.Role == "user" {
 			s.Title = displayTitle(m.Text)
 		}
+	}
+	if len(s.Messages) == 0 && (src.agent != format || src.agent == "cursor" || src.agent == "kimi" || src.agent == "droid") {
+		return candidate{}
 	}
 	if s.Title == "" {
 		name := filepath.Base(src.path)

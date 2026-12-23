@@ -18,6 +18,7 @@ import {
  type DonutItem,
  type UsagePoint,
 } from './usage-trend';
+import { budgetTasks, BudgetSummary, type UsageBudgets } from './budget-ring';
 import './usage.css';
 
 type Currency = 'USD' | 'CNY';
@@ -31,6 +32,9 @@ type UsageSettings = {
  budgetAmount?: number;
  budgetCurrency?: Currency;
  budgetPeriod?: BudgetPeriod;
+ observerBudgetAmount?: number;
+ observerBudgetCurrency?: Currency;
+ observerBudgetPeriod?: BudgetPeriod;
 };
 type UsageRow = {
  connectionId: string;
@@ -322,22 +326,35 @@ function PriceEditor({
  );
 }
 
+type LimitDraft = { amount:string; currency:Currency; period:BudgetPeriod };
+
+function initialLimit(amount = 0, currency: Currency = 'CNY', period: BudgetPeriod = 'monthly'): LimitDraft {
+ return { amount: amount > 0 ? String(amount) : '', currency, period };
+}
+
 function FxPanel({
  settings,
+ pending,
  api,
  onSaved,
  onClose,
 }: {
  settings: UsageSettings;
+ pending:boolean;
  api: Api;
  onSaved: (next: UsageSettings) => void;
  onClose: () => void;
 }) {
  const [displayCurrency, setDisplayCurrency] = useState<DisplayCurrency>(settings.displayCurrency);
  const [rateText, setRateText] = useState(String(settings.usdToCny));
- const [budgetPeriod, setBudgetPeriod] = useState<BudgetPeriod>(settings.budgetPeriod ?? 'monthly');
- const [budgetCurrency, setBudgetCurrency] = useState<Currency>(settings.budgetCurrency ?? 'CNY');
- const [budgetText, setBudgetText] = useState(settings.budgetAmount && settings.budgetAmount > 0 ? String(settings.budgetAmount) : '');
+ const [initial] = useState(() => ({
+  review: initialLimit(settings.budgetAmount, settings.budgetCurrency, settings.budgetPeriod),
+  observer: initialLimit(settings.observerBudgetAmount, settings.observerBudgetCurrency, settings.observerBudgetPeriod),
+ }));
+ const [limits, setLimits] = useState(initial);
+ function updateLimit(task:keyof UsageBudgets, patch:Partial<LimitDraft>) {
+  setLimits(previous => ({...previous, [task]:{...previous[task], ...patch}}));
+ }
  const [saving, setSaving] = useState(false);
  const [error, setError] = useState('');
 
@@ -348,22 +365,40 @@ function FxPanel({
    setError('请填写 0.01 至 1000 之间的汇率数值。');
    return;
   }
-  const trimmedBudget = budgetText.trim();
-  const budgetAmount = trimmedBudget === '' ? 0 : Number(trimmedBudget);
-  if (!Number.isFinite(budgetAmount) || budgetAmount < 0 || budgetAmount > 1000000) {
-   setError('请填写 0 至 1000000 之间的费用额度，留空表示不设上限。');
+  const patch:Partial<UsageSettings> = {};
+  if (displayCurrency !== settings.displayCurrency) patch.displayCurrency = displayCurrency;
+  if (rate !== settings.usdToCny) patch.usdToCny = rate;
+  for (const {key, label} of budgetTasks) {
+   const {amount, currency, period} = limits[key];
+   const old = initial[key];
+   if (old.amount === amount && old.currency === currency && old.period === period) continue;
+   if (key === 'observer' && pending && !amount.trim()) {
+    setError('请为 AI 记忆填写额度，输入 0 表示不设上限。');
+    return;
+   }
+   const value = Number(amount);
+   if (!Number.isFinite(value) || value < 0 || value > 1000000) {
+    setError(label + '额度应在 0 到 1,000,000 之间。');
+    return;
+   }
+   if (key === 'review') {
+    patch.budgetAmount = value;
+    patch.budgetCurrency = currency;
+    patch.budgetPeriod = period;
+   } else {
+    patch.observerBudgetAmount = value;
+    patch.observerBudgetCurrency = currency;
+    patch.observerBudgetPeriod = period;
+   }
+  }
+  if (!Object.keys(patch).length) {
+   onClose();
    return;
   }
   setSaving(true);
   setError('');
   try {
-   const saved = await api<UsageSettings>('usage/settings', {
-    displayCurrency,
-    usdToCny: rate,
-    budgetAmount,
-    budgetCurrency,
-    budgetPeriod,
-   });
+   const saved = await api<UsageSettings>('usage/settings', patch);
    onSaved(saved);
    onClose();
   } catch (err) {
@@ -377,7 +412,7 @@ function FxPanel({
    <div className="usage-fx-row">
     <label>
      汇总展示方式
-     <select value={displayCurrency} onChange={e => setDisplayCurrency(e.target.value as DisplayCurrency)}>
+     <select value={displayCurrency} onChange={e => { const value = e.target.value; setDisplayCurrency(value === 'CNY' || value === 'USD' ? value : 'auto'); }}>
       <option value="auto">按原币种展示（混币种时自动折算）</option>
       <option value="CNY">统一折合人民币 (CNY)</option>
       <option value="USD">统一折合美元 (USD)</option>
@@ -394,31 +429,41 @@ function FxPanel({
       onChange={e => setRateText(e.target.value)}
      />
     </label>
-    <label>
-     额度周期
-     <select value={budgetPeriod} onChange={e => setBudgetPeriod(e.target.value as BudgetPeriod)}>
-      <option value="monthly">每月额度</option>
-      <option value="daily">每日额度</option>
-     </select>
-    </label>
-    <label>
-     额度上限（{budgetCurrency === 'CNY' ? '¥' : '$'}）
-     <div style={{ display: 'flex', gap: 6 }}>
-      <select aria-label="额度币种" value={budgetCurrency} onChange={e => setBudgetCurrency(e.target.value as Currency)} style={{ width: 78 }}>
-       <option value="CNY">CNY ¥</option>
-       <option value="USD">USD $</option>
-      </select>
-      <input
-       type="number"
-       min="0"
-       max="1000000"
-       step="0.5"
-       placeholder="不限"
-       value={budgetText}
-       onChange={e => setBudgetText(e.target.value)}
-      />
-     </div>
-    </label>
+   </div>
+   <div className="usage-limit-editors">
+    {budgetTasks.map(({key,label}) => {
+     const limit = limits[key];
+     const needsConfirmation = pending && key === 'observer';
+     return <fieldset className="usage-fx-row" key={key} disabled={saving}>
+      <legend>{label}</legend>
+      <label>
+       额度周期
+       <select aria-label={label+'额度周期'} value={limit.period}
+        onChange={e => updateLimit(key,{period:e.target.value==='daily'?'daily':'monthly'})}>
+        <option value="monthly">每月</option>
+        <option value="daily">每日</option>
+       </select>
+      </label>
+      <label>
+       币种
+       <select aria-label={label+'额度币种'} value={limit.currency}
+        onChange={e => updateLimit(key,{currency:e.target.value==='USD'?'USD':'CNY'})}>
+        <option value="CNY">CNY ¥</option>
+        <option value="USD">USD $</option>
+       </select>
+      </label>
+      <label>
+       额度上限
+       <input type="number" aria-label={label+'额度上限'} min="0" max="1000000" step="any"
+        placeholder={needsConfirmation?'待设置':'不限'} value={limit.amount}
+        onChange={e => updateLimit(key,{amount:e.target.value})}/>
+      </label>
+      {needsConfirmation && <button type="button" className="text-button" onClick={()=>updateLimit(key,{amount:'0'})}>设为不限</button>}
+     </fieldset>;
+    })}
+   </div>
+   <div className="usage-fx-row">
+    <p className="usage-footnote">两项独立计费，达到上限仅暂停该项付费调用。{pending?'请单独设置 AI 记忆额度，输入 0 表示不限。':'留空或填 0 表示不限。'}</p>
     <div className="usage-fx-actions">
      <button className="button primary" type="submit" disabled={saving}>{saving ? '保存中…' : '应用'}</button>
      <button className="button secondary" type="button" onClick={onClose}>关闭</button>
@@ -436,7 +481,6 @@ function UsageContent({
  days,
  api,
  refresh,
- onOpenFx,
 }: {
  rows: UsageRow[];
  trend: UsagePoint[];
@@ -444,7 +488,6 @@ function UsageContent({
  days: number;
  api: Api;
  refresh: () => void;
- onOpenFx: () => void;
 }) {
  const [sort, setSort] = useState<Ranking>('cost');
  const [rowFilter, setRowFilter] = useState<RowFilter>('all');
@@ -520,16 +563,8 @@ function UsageContent({
    a.connectionId.localeCompare(b.connectionId),
  );
 
- // Daily burn rate & budget projection
  const activeDays = Math.max(1, days > 0 ? days : Math.max(1, trend.length));
  const dailyBurn = hasCost ? unifiedAmount / activeDays : 0;
- const budgetCurrency = settings.budgetCurrency ?? 'CNY';
- const budgetAmount = settings.budgetAmount ?? 0;
- const spentInBudgetCur = hasCost ? convertCost(sumUSD, sumCNY, budgetCurrency, settings.usdToCny) : 0;
- const budgetPct = budgetAmount > 0 ? (spentInBudgetCur / budgetAmount) * 100 : 0;
- const budgetTone = budgetPct >= 85 ? 'red' : budgetPct >= 60 ? 'yellow' : 'green';
- const projectedMonth = dailyBurn * 30;
-
  // Estimate Prompt Cache savings from input vs cacheRead price differential
  let savedCacheAmount = 0;
  for (const row of rows) {
@@ -586,7 +621,7 @@ function UsageContent({
 
  return (
   <>
-   <div className="usage-summary usage-summary-4" aria-label="用量概览">
+   <div className="usage-summary" aria-label="用量概览">
     <section className="usage-kpi primary">
      <h2>费用估算</h2>
      <strong title={hasCost ? `${hasUSD ? formatExactMoney(sumUSD, 'USD') : ''}${mixedCurrencies ? ' + ' : ''}${hasCNY ? formatExactMoney(sumCNY, 'CNY') : ''}` : undefined}>
@@ -597,32 +632,6 @@ function UsageContent({
        ? `${days > 1 ? `日均 ${formatMoney(dailyBurn, primaryCurrency)}` : `${integers.format(pricedRequests)} 次计价`}${shouldConvert ? ` · ${rawBreakdownParts.join(' + ')}` : ''}`
        : '暂无已计价记录'}
      </small>
-    </section>
-
-    <section className="usage-kpi">
-     <div className="usage-kpi-head">
-      <h2>额度</h2>
-      {budgetAmount > 0 && <span className={`usage-kpi-pill tone-${budgetTone}`}>{Math.round(budgetPct)}%</span>}
-     </div>
-     {budgetAmount > 0 ? (
-      <>
-       <strong>{formatMoney(budgetAmount, budgetCurrency)}</strong>
-       <div className="usage-kpi-meter" aria-hidden="true">
-        <span className={`tone-${budgetTone}`} style={{ width: `${Math.min(100, budgetPct)}%` }} />
-       </div>
-       <small>
-        {settings.budgetPeriod === 'daily' ? '日限' : '月限'}
-        {hasCost && dailyBurn > 0 ? ` · 月均 ≈ ${formatMoney(projectedMonth, primaryCurrency)}` : ''}
-       </small>
-      </>
-     ) : (
-      <>
-       <strong>不限</strong>
-       <small>
-        <button type="button" className="text-button usage-inline-link" onClick={onOpenFx}>设置上限</button>
-       </small>
-      </>
-     )}
     </section>
 
     <section className="usage-kpi">
@@ -843,9 +852,10 @@ function UsageContent({
  );
 }
 
-export function UsageDashboard({ api, onSettings, onBudgetChange }: { api: Api; onSettings: () => void; onBudgetChange?: () => void }) {
+export function UsageDashboard({ api, budgets, onSettings, onBudgetChange }: { api: Api; budgets?:UsageBudgets; onSettings: () => void; onBudgetChange?: () => void }) {
  const [days, setDays] = useState<number>(7);
  const [connectionId, setConnectionId] = useState<string>('');
+ const [purpose, setPurpose] = useState('');
  const [refresh, setRefresh] = useState(0);
  const [data, setData] = useState<UsageData>();
  const [error, setError] = useState('');
@@ -858,6 +868,7 @@ export function UsageDashboard({ api, onSettings, onBudgetChange }: { api: Api; 
   setError('');
   const params = new URLSearchParams({ days: String(days) });
   if (connectionId) params.set('connectionId', connectionId);
+  if (purpose) params.set('purpose', purpose);
   api<UsageData>(`usage?${params.toString()}`, undefined, controller.signal)
    .then(result => {
     if (!controller.signal.aborted) {
@@ -877,19 +888,17 @@ export function UsageDashboard({ api, onSettings, onBudgetChange }: { api: Api; 
     if (!controller.signal.aborted) setLoading(false);
    });
   return () => controller.abort();
- }, [api, days, connectionId, refresh]);
+ }, [api, days, connectionId, purpose, refresh]);
 
- const settings = data?.settings ?? { displayCurrency: 'auto' as DisplayCurrency, usdToCny: 7.2, budgetAmount: 0, budgetCurrency: 'CNY' as Currency, budgetPeriod: 'monthly' as BudgetPeriod };
  const connections = data?.connections ?? [];
- const budgetTag = settings.budgetAmount && settings.budgetAmount > 0
-  ? ` · ${settings.budgetPeriod === 'daily' ? '日' : '月'}限 ${formatMoney(settings.budgetAmount, settings.budgetCurrency ?? 'CNY')}`
-  : '';
- const fxLabel = (settings.displayCurrency === 'auto'
-  ? `原币种 · 1:${settings.usdToCny}`
-  : `折合 ${settings.displayCurrency} · 1:${settings.usdToCny}`) + budgetTag;
+ function reload(){
+  setRefresh(value => value + 1);
+  onBudgetChange?.();
+ }
 
  return (
   <div className="usage-page">
+   {budgets && <BudgetSummary budgets={budgets}/>}
    <div className="usage-toolbar">
     <div className="usage-toolbar-left">
      <div className="segments" role="group" aria-label="用量时间范围">
@@ -898,17 +907,23 @@ export function UsageDashboard({ api, onSettings, onBudgetChange }: { api: Api; 
         key={period.days}
         type="button"
         aria-pressed={days === period.days}
-        onClick={() => {
-         if (days !== period.days) {
-          setData(undefined);
-          setDays(period.days);
-         }
-        }}
+        onClick={() => setDays(period.days)}
        >
         {period.label}
        </button>
       ))}
      </div>
+     <label className="select usage-conn-select">
+      <Filter size={13} aria-hidden="true"/>
+      <select aria-label="按用途筛选" value={purpose}
+       onChange={e=>{setPurpose(e.target.value); setConnectionId('');}}>
+       <option value="">全部用途</option>
+       {budgetTasks.map(({key,label})=><option value={key} key={key}>{label}</option>)}
+       <option value="other">其他调用</option>
+       <option value="legacy">旧版未分类</option>
+      </select>
+      <ChevronDown size={13} aria-hidden="true"/>
+     </label>
      {connections.length > 1 && (
       <label className="select usage-conn-select">
        <Filter size={13} aria-hidden="true" />
@@ -932,16 +947,17 @@ export function UsageDashboard({ api, onSettings, onBudgetChange }: { api: Api; 
       type="button"
       className="button secondary usage-fx-toggle"
       aria-expanded={showFx}
+      disabled={!data || loading}
       onClick={() => setShowFx(open => !open)}
      >
       <SlidersHorizontal size={13} aria-hidden="true" />
-      <span>{fxLabel}</span>
+      <span>额度与汇率</span>
      </button>
      <button
       className="button secondary"
       type="button"
       disabled={loading}
-      onClick={() => setRefresh(value => value + 1)}
+      onClick={reload}
      >
       <RefreshCw size={14} aria-hidden="true" />
       刷新
@@ -949,9 +965,10 @@ export function UsageDashboard({ api, onSettings, onBudgetChange }: { api: Api; 
     </div>
    </div>
 
-   {showFx && (
+   {showFx && data && (
     <FxPanel
-     settings={settings}
+     settings={data.settings}
+     pending={!!budgets?.observer.pending}
      api={api}
      onSaved={next => {
       setData(prev => (prev ? { ...prev, settings: next } : prev));
@@ -964,37 +981,39 @@ export function UsageDashboard({ api, onSettings, onBudgetChange }: { api: Api; 
    {error && (
     <div className="feedback error" role="alert">
      {error}
-     <button type="button" className="button secondary" onClick={() => setRefresh(value => value + 1)}>
+     <button type="button" className="button secondary" onClick={reload}>
       重试
      </button>
     </div>
    )}
 
-   {!data && loading && <EagleLoading label="正在读取用量" />}
+   {purpose==='legacy' && <p className="usage-footnote">旧版用量没有标记用途，保留在总用量中。</p>}
+   {purpose==='other' && <p className="usage-footnote">其他调用包括单次会话提炼、报告生成和连接测试。</p>}
+   {loading && <EagleLoading label="正在读取用量" />}
 
-   {data && (data.rows.length ? (
+   {data && !loading && (data.rows.length ? (
     <UsageContent
      rows={data.rows}
      trend={data.trend}
-     settings={settings}
+     settings={data.settings}
      days={days}
      api={api}
-     refresh={() => setRefresh(value => value + 1)}
-     onOpenFx={() => setShowFx(true)}
+     refresh={reload}
     />
    ) : (
     <div className="empty">
      <span className="empty-icon"><ChartNoAxesColumnIncreasing size={24} /></span>
      <h3>这段时间没有模型请求</h3>
-     <p>首次运行回顾、会话提炼、模型报告或测试连接后，Token 消耗与多厂商费用统计会出现在这里。</p>
+     <p>可切换时间、用途或模型连接查看其他请求记录。</p>
      <div className="usage-empty-actions">
+      {purpose && <button className="button secondary" type="button" onClick={()=>{ setPurpose(''); setConnectionId(''); }}>查看全部用途</button>}
       {connectionId && (
        <button className="button secondary" type="button" onClick={() => setConnectionId('')}>
         查看全部连接
        </button>
       )}
       {days !== 0 && (
-       <button className="button secondary" type="button" onClick={() => { setData(undefined); setDays(0); }}>
+       <button className="button secondary" type="button" onClick={() => setDays(0)}>
         查看全部时间
        </button>
       )}

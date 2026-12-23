@@ -536,3 +536,72 @@ func reviewTestGateway(t *testing.T, batches []reviewTestBatch) (*httptest.Serve
 	t.Cleanup(gateway.Close)
 	return gateway, &calls
 }
+
+func TestAutomaticReviewPinnedModelIndependentOfObserver(t *testing.T) {
+	item := reviewTestSession()
+	var calls atomic.Int32
+	// The mock gateway rejects any completion using the provider default "large".
+	a := newObserverTest(t, item, func(w http.ResponseWriter, _ *http.Request, batch []distill.Input) {
+		calls.Add(1)
+		observerReply(w, batch)
+	})
+	ctx := t.Context()
+	a.review.wake = make(chan struct{}, 1)
+	observer, err := a.observerSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer.Model = "large"
+	body, _ := json.Marshal(observer)
+	reviewTestRequest(t, a, "POST", "/api/observer/settings", string(body))
+	id := observer.ConnectionID
+	const path = "/api/review-settings"
+	save := func(fields string, code int) {
+		t.Helper()
+		usageRequest(t, a, "POST", path, fmt.Sprintf(`{"connectionId":%q%s}`, id, fields), code)
+	}
+	setReviewTestModel(t, a, id)
+	if got := reviewTestRequest(t, a, "GET", path, ""); !strings.Contains(got, `"model":""`) {
+		t.Fatalf("existing review should follow the default: %s", got)
+	}
+	a.saveReviewFailure(ctx, item.ID, reviewIssue{revision: reviewRevision(item.Messages), message: "invalid"})
+	save(`,"model":"small"`, 200)
+	save(`,"maxAgeDays":0`, 200)
+	save(`,"model":"missing"`, 400)
+	usageRequest(t, a, "POST", path, `{"connectionId":"","model":"small"}`, 400)
+	for _, url := range []string{path, "/api/reviews?" + reviewTestWindow} {
+		var result struct{ Model string }
+		if err := json.Unmarshal(usageRequest(t, a, "GET", url, "", 200), &result); err != nil || result.Model != "small" {
+			t.Fatalf("%s: unexpected model %q (%v)", url, result.Model, err)
+		}
+	}
+	a.processReviews(ctx, false)
+	if calls.Load() != 1 || readReviewTestEntry(t, a).State != "ready" {
+		t.Fatalf("review did not use pinned model after prior failure, calls=%d", calls.Load())
+	}
+	const retry = "/api/reviews/retry"
+	usageRequest(t, a, "POST", retry, `{"id":"checkpoint"}`, 200)
+	a.processReviews(ctx, false)
+	if calls.Load() != 2 || readReviewTestEntry(t, a).State != "ready" {
+		t.Fatalf("retry did not use pinned model, calls=%d", calls.Load())
+	}
+	if cfg, err := a.connectionConfig(id); err != nil || cfg.Model != "large" {
+		t.Fatal("changed provider default")
+	}
+	if got, err := a.observerSettings(ctx); err != nil || got != observer {
+		t.Fatal("changed observer selection")
+	}
+
+	if _, err := a.db.Exec(`UPDATE settings SET content=json_remove(content,'$.selectedModels') WHERE name=?`, "model:"+id); err != nil {
+		t.Fatal(err)
+	}
+	usageRequest(t, a, "POST", retry, `{"id":"checkpoint"}`, 400)
+	a.processReviews(ctx, false)
+	if !a.review.settingsError || calls.Load() != 2 {
+		t.Fatal("removed pin fell back to provider default")
+	}
+	save(`,"model":""`, 200)
+	if got := reviewTestRequest(t, a, "GET", path, ""); !strings.Contains(got, `"model":""`) {
+		t.Fatalf("pin not cleared: %s", got)
+	}
+}

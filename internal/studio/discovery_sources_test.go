@@ -17,7 +17,7 @@ func TestDiscoverSourcesMagpie(t *testing.T) {
 	writeDiscoveryFixture(t, config, "magpie/providers.json", `{"providers":[
 		{"id":"relay","name":"Relay","key":"fixture-magpie-a","chat":"https://relay.example/chat/v1","responses":"https://relay.example/v1/responses","baseAPI":"responses","models":["model-a"],"icon":"openrouter"},
 		{"id":"native","key":"fixture-magpie-b","anthropic":"https://anthropic.example","chat":"https://relay.example/v1","keyProtocol":"anthropic","authHeader":"x-api-key"},
-		{"id":"gemini","key":"fixture-magpie-c","gemini":"https://gemini.example/v1beta"},
+		{"id":"gemini","key":"fixture-magpie-c","gemini":"https://gemini.example/v1beta","icon":"gemini-color"},
 		{"id":"unsupported","key":"fixture-magpie-d","chat":"https://relay.example","baseAPI":"decide"},
 		{"id":"off","key":"fixture-magpie-e","chat":"https://relay.example","off":true},
 		{"id":"remote-no-key","chat":"https://relay.example"},
@@ -33,7 +33,7 @@ func TestDiscoverSourcesMagpie(t *testing.T) {
 	want := []modelConnection{
 		{Preset: "compatible", APIProtocol: "responses", BaseURL: "https://relay.example/v1", Name: "Relay", Model: "model-a", Icon: "openrouter"},
 		{Preset: "compatible", APIProtocol: "anthropic", BaseURL: "https://anthropic.example/v1", Name: "native", Icon: "magpie"},
-		{Preset: "compatible", APIProtocol: "gemini", BaseURL: "https://gemini.example/v1beta", Name: "gemini", Icon: "magpie"},
+		{Preset: "compatible", APIProtocol: "gemini", BaseURL: "https://gemini.example/v1beta", Name: "gemini", Icon: "gemini"},
 		{Preset: "gateway", GatewayAPI: "chat", BaseURL: "http://127.0.0.1:3425/v1", Name: "local", Icon: "magpie"},
 		{Preset: "gateway", GatewayAPI: "responses", BaseURL: "http://[::1]:9999/v1", Name: "other", Icon: "magpie"},
 	}

@@ -123,6 +123,7 @@ func (a *app) restoreBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	if result.Added > 0 && len(backup.ArchivedSessions) > 0 {
 		a.wakeReview(true)
+		a.cancelArchivedObservations(backup.ArchivedSessions)
 	}
 	jsonReply(w, result)
 }
@@ -369,6 +370,9 @@ func (a *app) importBackup(ctx context.Context, backup workspaceBackup) (backupI
 			VALUES(?,?,?,?,?) ON CONFLICT(scope) DO NOTHING`, row.Scope, string(report), row.ReportRevision, draft, row.DraftRevision); err != nil {
 			return restored, err
 		}
+	}
+	if err = a.syncMemoryIndexTx(ctx, tx); err != nil {
+		return restored, err
 	}
 	err = tx.Commit()
 	committed = err == nil

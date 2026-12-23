@@ -39,6 +39,7 @@ type app struct {
 	data           string
 	discoveryNonce string
 	review         reviewWorker
+	observer       observerWorker
 	revisions      map[string]string
 }
 
@@ -46,6 +47,10 @@ type note struct {
 	ID        int64         `json:"id"`
 	SessionID string        `json:"sessionId"`
 	Topic     distill.Topic `json:"topic"`
+	Source    string        `json:"source,omitempty"`
+	Agent     string        `json:"agent,omitempty"`
+	Project   string        `json:"project,omitempty"`
+	Updated   string        `json:"updated,omitempty"`
 }
 
 type overviewItem struct {
@@ -67,7 +72,11 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`PRAGMA busy_timeout=5000;
+	walPragma := ""
+	if !demo && data != "" {
+		walPragma = "PRAGMA journal_mode=WAL;\n "
+	}
+	_, err = db.Exec(walPragma + `PRAGMA busy_timeout=5000;
  CREATE TABLE IF NOT EXISTS topics (session TEXT PRIMARY KEY, content TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, session TEXT NOT NULL, content TEXT NOT NULL, UNIQUE(session, content));
  CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, content TEXT NOT NULL);
@@ -86,8 +95,12 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
  CREATE TRIGGER IF NOT EXISTS keep_recent_platform_logs AFTER INSERT ON platform_logs
  BEGIN
    DELETE FROM platform_logs WHERE id <= (SELECT id FROM platform_logs ORDER BY id DESC LIMIT 1 OFFSET 1000);
- END;` + usageSchema)
+ END;` + usageSchema + memorySchema + recallCheckSchema)
 	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := migrateUsagePurpose(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -117,6 +130,10 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
 			db.Close()
 			return nil, err
 		}
+		if err := a.demoObservations(); err != nil {
+			db.Close()
+			return nil, err
+		}
 		if err := a.demoLogs(time.Now()); err != nil {
 			db.Close()
 			return nil, err
@@ -135,10 +152,18 @@ func New(reader *sessions.Store, data string, demo bool) (*app, error) {
 			a.startReview()
 		}
 	}
+	if err := a.syncMemoryIndex(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if !demo {
+		a.startObserver()
+	}
 	return a, nil
 }
 
 func (a *app) Close() error {
+	a.observer.stop()
 	a.review.stop()
 	if a.reader != nil {
 		return errors.Join(a.reader.Close(), a.db.Close())
@@ -152,7 +177,11 @@ func jsonReply(w http.ResponseWriter, data any) {
 }
 
 func decode(w http.ResponseWriter, r *http.Request, value any) bool {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	return decodeLimited(w, r, value, 64<<10)
+}
+
+func decodeLimited(w http.ResponseWriter, r *http.Request, value any, limit int64) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
 	if err := d.Decode(value); err != nil || d.Decode(new(any)) != io.EOF {
 		http.Error(w, "请求格式无效", http.StatusBadRequest)
@@ -261,6 +290,20 @@ func (a *app) routes(ui http.Handler, version, changelog string) http.Handler {
 	mux.HandleFunc("POST /api/review-settings", a.setReviewModel)
 	mux.HandleFunc("GET /api/desktop-startup", a.desktopStartup)
 	mux.HandleFunc("POST /api/desktop-startup", a.desktopStartup)
+	mux.HandleFunc("GET /api/observer", a.observerBoard)
+	mux.HandleFunc("GET /api/observer/settings", a.getObserverSettings)
+	mux.HandleFunc("POST /api/observer/settings", a.setObserverSettings)
+	mux.HandleFunc("GET /api/observer/preview", a.previewObservation)
+	mux.HandleFunc("GET /api/observer/checks", a.recallChecks)
+	mux.HandleFunc("GET /api/observer/handoff", a.previewHandoff)
+	mux.HandleFunc("GET /api/observer/quality", a.observerQuality)
+	mux.HandleFunc("POST /api/observer/checks", a.recallChecks)
+	mux.HandleFunc("POST /api/observer/run", a.requestObservation)
+	mux.HandleFunc("POST /api/observer/visibility", a.observationVisibility)
+	mux.HandleFunc("GET /api/mcp", a.mcpInfo)
+	mux.HandleFunc("POST /api/mcp/sync", a.mcpSync)
+	mux.HandleFunc("POST /api/mcp/install", a.mcpInstall)
+	mux.HandleFunc("GET /api/mcp/preview", a.mcpPreview)
 	return mux
 }
 
@@ -353,6 +396,7 @@ func (a *app) scanSources(sources map[string][]string, trigger string) {
 
 	wasScanned := !a.lastScan.IsZero()
 	a.lastScan = finished
+	_ = a.syncMemoryIndex(context.Background())
 
 	if !wasScanned {
 		trigger = "startup"
@@ -568,6 +612,7 @@ func (a *app) generate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无法保存提炼结果", 500)
 		return
 	}
+	_ = a.syncSessionMemory(r.Context(), s.ID)
 	jsonReply(w, list)
 }
 
@@ -603,6 +648,43 @@ func (a *app) notes(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无法读取知识库", 500)
 		return
 	}
+	agentRows, err := a.db.QueryContext(r.Context(), `SELECT id, project_name, kind, status, title, problem, approach, outcome, lesson, files_json, source_agent, updated FROM agent_memories ORDER BY id DESC`)
+	if err != nil {
+		http.Error(w, "无法读取 Agent 知识条目", 500)
+		return
+	}
+	defer agentRows.Close()
+	for agentRows.Next() {
+		var id int64
+		var projectName, kind, status, title, problem, approach, outcome, lesson, filesJSON, sourceAgent, updated string
+		if agentRows.Scan(&id, &projectName, &kind, &status, &title, &problem, &approach, &outcome, &lesson, &filesJSON, &sourceAgent, &updated) != nil {
+			http.Error(w, "无法读取 Agent 知识条目", 500)
+			return
+		}
+		var files []string
+		_ = json.Unmarshal([]byte(filesJSON), &files)
+		items = append(items, note{
+			ID:      id,
+			Source:  "agent",
+			Agent:   sourceAgent,
+			Project: projectName,
+			Updated: updated,
+			Topic: distill.Topic{
+				Title:    title,
+				Problem:  problem,
+				Approach: approach,
+				Outcome:  outcome,
+				Status:   status,
+				Kind:     kind,
+				Lesson:   lesson,
+				Files:    files,
+			},
+		})
+	}
+	if agentRows.Err() != nil {
+		http.Error(w, "无法读取 Agent 知识条目", 500)
+		return
+	}
 	jsonReply(w, items)
 }
 
@@ -631,6 +713,7 @@ func (a *app) saveNote(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无法保存知识条目", 500)
 		return
 	}
+	_ = a.syncSessionMemory(r.Context(), n.SessionID)
 	jsonReply(w, map[string]bool{"ok": true})
 }
 
@@ -640,7 +723,8 @@ func (a *app) deleteNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID int64 `json:"id"`
+		ID     int64  `json:"id"`
+		Source string `json:"source"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -649,10 +733,15 @@ func (a *app) deleteNote(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无效的知识条目 ID", 400)
 		return
 	}
-	if _, err := a.db.ExecContext(r.Context(), `DELETE FROM notes WHERE id = ?`, body.ID); err != nil {
+	query := `DELETE FROM notes WHERE id = ?`
+	if body.Source == "agent" {
+		query = `DELETE FROM agent_memories WHERE id = ?`
+	}
+	if _, err := a.db.ExecContext(r.Context(), query, body.ID); err != nil {
 		http.Error(w, "无法删除知识条目", 500)
 		return
 	}
+	_ = a.syncMemoryIndex(r.Context())
 	jsonReply(w, map[string]bool{"ok": true})
 }
 

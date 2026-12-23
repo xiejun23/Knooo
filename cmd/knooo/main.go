@@ -13,15 +13,18 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	knooo "github.com/xiejun23/Knooo"
+	"github.com/xiejun23/Knooo/internal/mcp"
 	"github.com/xiejun23/Knooo/internal/sessions"
 	"github.com/xiejun23/Knooo/internal/studio"
 	"github.com/xiejun23/Knooo/internal/update"
@@ -33,6 +36,19 @@ var startupConfig []byte
 var assets = knooo.Assets
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "hook" {
+		runHook(os.Args[2:], os.Stdin, os.Stdout)
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "mcp" {
+		if runtime.GOOS == "windows" && os.Getenv("GOMEMLIMIT") == "" {
+			debug.SetMemoryLimit(128 << 20)
+		}
+		if err := runMCP(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	var config struct {
 		Host string `json:"host"`
 		Port uint16 `json:"port"`
@@ -153,4 +169,33 @@ func listenLocal(defaultAddress, override string) (net.Listener, error) {
 	}
 	log.Printf("无法监听默认地址 %s，改用系统分配的本机端口：%v", address, err)
 	return net.Listen("tcp4", net.JoinHostPort(host, "0"))
+}
+
+func runMCP(args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	data := fs.String("data", "", "Application data directory")
+	demo := fs.Bool("demo", false, "Use isolated example data")
+	refresh := fs.Bool("refresh", false, "Scan local agent sessions before serving")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	store, err := studio.OpenMemoryStore("", *data, *demo)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	if *refresh && !*demo {
+		if err := store.Sync(ctx, true); err != nil {
+			return err
+		}
+	}
+	server := mcp.NewServer(store, strings.TrimSpace(knooo.Version))
+	return server.ServeStdio(ctx, os.Stdin, os.Stdout)
 }
