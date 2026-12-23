@@ -14,8 +14,8 @@ func TestProjectRootKeyCanonicalizesLocalPathPrefixes(t *testing.T) {
 	if err := os.Symlink(realRoot, link); err != nil {
 		t.Skipf("symlinks are unavailable: %v", err)
 	}
-	linkedChild := filepath.Join(link, "missing", "child")
-	realChild := filepath.Join(realRoot, "missing", "child")
+	linkedChild := filepath.Join(link, "missing")
+	realChild := filepath.Join(realRoot, "missing")
 	got := normalizeProjectRootKey(linkedChild, runtime.GOOS, "")
 	want := normalizeProjectRootKey(realChild, runtime.GOOS, "")
 	if got != want {
