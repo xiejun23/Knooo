@@ -102,6 +102,11 @@ func (a *app) savedConnectionFingerprints() (map[[32]byte]bool, error) {
 				key = a.unlockModelKey(profile.normalize(), config, secret)
 			}
 			saved[connectionFingerprint(config, key)] = true
+			for protocol, address := range profile.OtherEndpoints {
+				if alt, err := profile.atEndpoint(protocol, address).validatedConfig(""); err == nil {
+					saved[connectionFingerprint(alt, key)] = true
+				}
+			}
 		}
 	}
 	return saved, rows.Err()

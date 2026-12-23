@@ -280,7 +280,7 @@ func (a *app) search(w http.ResponseWriter, r *http.Request) {
 			item.MoreMatches = []string{s.ID}
 		}
 		// shortcut: compare complete issue text exactly until we have a reliable semantic matcher.
-		key := [7]string{projectPath(s), s.Agent, normalize(t.Title), normalize(t.Problem), normalize(t.Outcome), t.Status, sessionLocation(s)}
+		key := [7]string{projectPath(s), s.Agent, normalize(t.Title), normalize(t.Problem), normalize(t.Outcome), t.Status, s.LocationKey()}
 		if best > 0 && key[2] != "" && key[3] != "" && key[0] != "" {
 			if index, ok := groups[key]; ok {
 				existing := &result[index]

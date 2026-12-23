@@ -57,6 +57,28 @@ makensis -WX -DAPP_VERSION="$version" packaging/windows.nsi
 3. 将新版本号写入 `VERSION`，例如 `0.1.3`。在 `CHANGELOG.md` 顶部加入 `## vX.Y.Z · YYYY-MM-DD`，用 `- [更新] **简明标题**：说明内容。` 格式写清用户能感知的变化（类型支持 `更新`、`优化`、`公告`、`下线`，必要时可用 `修复`）。同一版本跨越多个日期时，可在版本下用 `### YYYY-MM-DD` 分组。有迁移步骤时把操作写进条目。保留已发布版本的日志。
 4. 运行 `bash packaging/release-notes.sh vX.Y.Z`，确认输出的是本次更新内容。提交日志和待发布改动后，在需要发版时把标签打到该提交并推送。CI 用同一节生成 GitHub Release 正文。
 
+## 官网与宝塔发布
+
+独立官网源码位于本地排除目录 `website/`，不进入主仓库。正式版发布后，在仓库根目录按顺序执行：
+
+```bash
+# 1. 构建并启动隔离演示，使用终端输出的带 token 地址
+go run ./cmd/knooo -demo -no-open -listen 127.0.0.1:16824
+
+# 2. 用 ego-browser 抓取当前版本的官网截图
+make site-screenshots KNOOO_URL='http://127.0.0.1:16824/#open=<token>'
+
+# 3. GitHub Release 完成后，下载安装包、校验 SHA-256、更新官网链接并删除旧版本目录
+make site-prepare
+
+# 4. 通过 rsync 增量同步到宝塔，清理旧版本安装包和网站压缩包，并验证公网地址
+make site-deploy
+```
+
+`make site-release` 等价于 `make site-prepare && make site-deploy`。默认使用 `root@121.196.108.218`、`/www/wwwroot/Knooo.xebron.top` 和 `~/.ssh/knooo_deploy_ed25519`，可通过 `KNOOO_SITE_HOST`、`KNOOO_SITE_DIR`、`KNOOO_SITE_KEY`、`KNOOO_SITE_URL` 覆盖。发布密钥只用于站点同步，不写入仓库。
+
+`site-prepare` 只保留 `VERSION` 对应的 `assets/vX.Y.Z/` 和 `downloads/vX.Y.Z/`。`site-deploy` 对 `assets/` 与 `downloads/` 使用 `rsync --delete`，根目录文件逐个覆盖，因此会保留宝塔的 `.well-known` 和 `.user.ini`，同时删除旧版本与历史网站压缩包。
+
 ## 应用内更新
 
 Knooo 启动时检查 GitHub 上的正式版，使用中每小时检查一次。「关于」页也可手动检查。发现新版后，Windows x64 安装版可从右上角下载并安装。Knooo 比对 GitHub 提供的 SHA-256，退出后由安装器写入原安装目录，再打开新版。程序数据保存在 `%APPDATA%\Knooo`。便携版和开发预览提供 GitHub 下载入口。

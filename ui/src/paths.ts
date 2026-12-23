@@ -3,7 +3,7 @@ export type Location = {platform:string; wsl?:string};
 export const locationKey = (source:Location) => source.wsl ? `wsl:${source.wsl}` : source.platform;
 
 export function locationLabel({platform,wsl}:Location) {
- if (platform==='wsl') return wsl ? `WSL · ${wsl}` : 'WSL';
+ if (wsl || platform==='wsl') return wsl ? `WSL · ${wsl}` : 'WSL';
  return ({windows:'Windows',linux:'Linux',darwin:'macOS'} as Record<string,string>)[platform] ?? (platform || '本机');
 }
 

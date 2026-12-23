@@ -214,7 +214,7 @@ func windowsEnvironment() (Environment, map[string]string, error) {
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $values = @{ UserProfile = [Environment]::GetFolderPath('UserProfile') }
-foreach ($name in @('CODEX_HOME','CLAUDE_CONFIG_DIR','PI_CODING_AGENT_DIR','PI_CODING_AGENT_SESSION_DIR','WORKBUDDY_CONFIG_DIR','DSH_HOME','GEMINI_CLI_HOME','COPILOT_HOME','QWEN_HOME','QWEN_RUNTIME_DIR')) {
+foreach ($name in @('CODEX_HOME','CLAUDE_CONFIG_DIR','PI_CODING_AGENT_DIR','PI_CODING_AGENT_SESSION_DIR','WORKBUDDY_CONFIG_DIR','DSH_HOME','GEMINI_CLI_HOME','COPILOT_HOME','QWEN_HOME','QWEN_RUNTIME_DIR','CURSOR_DATA_DIR','CODEBUDDY_CONFIG_DIR','QODER_CONFIG_DIR','QODERCN_CONFIG_DIR','KIMI_CODE_HOME','OPENCLAW_STATE_DIR','FACTORY_HOME_OVERRIDE','XDG_DATA_HOME','HERMES_HOME','OPENCODE_DB','CLINE_DIR','CLINE_DATA_DIR','CLINE_SESSION_DATA_DIR','KIMI_SHARE_DIR')) {
     $value = [Environment]::GetEnvironmentVariable($name, 'User')
     if (!$value) { $value = [Environment]::GetEnvironmentVariable($name, 'Machine') }
     if ($value) { $values[$name] = $value }
@@ -407,6 +407,11 @@ func projectDirectory(cwd, sourcePath string) string {
 	if !strings.HasPrefix(host, `\\wsl.localhost\`) && !strings.HasPrefix(host, `\\wsl$\`) {
 		return cwd
 	}
+	return WSLProjectPath(volume, cwd)
+}
+
+// WSLProjectPath maps an absolute Linux path on a WSL volume to the Windows host.
+func WSLProjectPath(volume, cwd string) string {
 	if strings.HasPrefix(cwd, "/mnt/") && len(cwd) >= 6 {
 		drive := cwd[5]
 		if drive >= 'a' && drive <= 'z' && (len(cwd) == 6 || cwd[6] == '/') {

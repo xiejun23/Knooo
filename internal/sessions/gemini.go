@@ -18,6 +18,18 @@ func (src source) isTranscript() bool {
 	switch src.agent {
 	case "antigravity":
 		return ext == ".db" && antigravityDBName.MatchString(filepath.Base(src.path))
+	case "cline":
+		return strings.HasSuffix(src.path, ".messages.json")
+	case "cline-vscode", "roo":
+		return filepath.Base(src.path) == "ui_messages.json"
+	case "cursor":
+		dir := filepath.Dir(src.path)
+		return ext == ".jsonl" && (filepath.Base(dir) == "agent-transcripts" ||
+			filepath.Base(filepath.Dir(dir)) == "agent-transcripts" && filepath.Base(dir) == strings.TrimSuffix(filepath.Base(src.path), ext))
+	case "kimi":
+		dir := filepath.Dir(src.path)
+		return filepath.Base(src.path) == "wire.jsonl" && filepath.Base(dir) == "main" && filepath.Base(filepath.Dir(dir)) == "agents" ||
+			filepath.Base(src.path) == "context.jsonl" && filepath.Base(filepath.Dir(filepath.Dir(dir))) == "sessions"
 	case "copilot":
 		return filepath.Base(src.path) == "events.jsonl"
 	case "qwen":

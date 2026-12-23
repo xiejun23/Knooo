@@ -65,7 +65,7 @@ type Message struct {
 	Role      string `json:"role"`
 	Text      string `json:"text"`
 	Timestamp string `json:"timestamp"`
-	Line      int    `json:"line"` // One-based physical line in Session.Path.
+	Line      int    `json:"line"` // One-based line or database message position.
 }
 
 type Store struct {
@@ -82,21 +82,30 @@ type Store struct {
 }
 
 type source struct {
-	agent string
-	path  string
+	agent     string
+	path      string
+	sessionID string // Shared databases hold multiple independent transcripts.
 }
 
 type discoveredSource struct {
 	source
-	codexHome string
-	cwd       string
-	root      int
+	databaseFile *cachedFile
+	codexHome    string
+	cwd          string
+	root         int
 }
 
-var agents = []string{"codex", "claude", "pi", "workbuddy", "dsh", "antigravity", "gemini", "copilot", "qwen"}
+var agents = []string{"codex", "claude", "pi", "workbuddy", "dsh", "antigravity", "gemini", "copilot", "qwen", "cursor", "kimi", "codebuddy", "openclaw", "omp", "droid", "qoder", "qoder-cn", "hermes", "opencode", "cline", "cline-vscode", "roo"}
 
 func SupportedAgent(agent string) bool {
 	return slices.Contains(agents, agent)
+}
+
+func (session Session) LocationKey() string {
+	if session.WSL != "" {
+		return "wsl:" + session.WSL
+	}
+	return session.Platform
 }
 
 func (session Session) MatchesAgent(filters ...string) bool {
@@ -106,6 +115,10 @@ func (session Session) MatchesAgent(filters ...string) bool {
 			continue
 		}
 		hasFilter = true
+		filter, location, scoped := strings.Cut(filter, "@")
+		if scoped && location != session.LocationKey() {
+			continue
+		}
 		if filter == session.Agent ||
 			(session.AgentVariant != "" && filter == session.Agent+":"+session.AgentVariant) {
 			return true
@@ -125,6 +138,14 @@ func New(home string) *Store {
 		home, _ = os.UserHomeDir()
 	}
 	return &Store{home: home, files: make(map[source]*cachedFile)}
+}
+
+// Home returns the base user home directory configured for this store.
+func (s *Store) Home() string {
+	if s == nil {
+		return ""
+	}
+	return s.home
 }
 
 // Scan reads default locations and any extra directories keyed by agent ID.
@@ -169,16 +190,24 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 	results := make([]refreshResult, len(sources))
 	// Each active parser can hold a long log line and its decoded payload.
 	workers := min(len(sources), min(max(runtime.GOMAXPROCS(0), 2), 4))
+	refresh := func(i int) {
+		defer s.progress.advance()
+		discovered := sources[i]
+		if discovered.databaseFile != nil {
+			results[i].file = discovered.databaseFile
+			return
+		}
+		src := discovered.source
+		var diskPtr *diskCacheEntry
+		if entry, ok := s.disk[src]; ok {
+			diskPtr = &entry
+		}
+		file, changed, err := src.refreshWithDisk(s.files[src], diskPtr)
+		results[i] = refreshResult{file: file, changed: changed, err: err}
+	}
 	if workers <= 1 {
-		for i, discovered := range sources {
-			src := discovered.source
-			var diskPtr *diskCacheEntry
-			if entry, ok := s.disk[src]; ok {
-				diskPtr = &entry
-			}
-			file, changed, err := src.refreshWithDisk(s.files[src], diskPtr)
-			results[i] = refreshResult{file: file, changed: changed, err: err}
-			s.progress.advance()
+		for i := range sources {
+			refresh(i)
 		}
 	} else {
 		jobs := make(chan int, len(sources))
@@ -192,14 +221,7 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 			go func() {
 				defer wg.Done()
 				for i := range jobs {
-					src := sources[i].source
-					var diskPtr *diskCacheEntry
-					if entry, ok := s.disk[src]; ok {
-						diskPtr = &entry
-					}
-					file, changed, err := src.refreshWithDisk(s.files[src], diskPtr)
-					results[i] = refreshResult{file: file, changed: changed, err: err}
-					s.progress.advance()
+					refresh(i)
 				}
 			}()
 		}
@@ -249,6 +271,8 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 			unit := "JSONL line(s)"
 			if src.agent == "antigravity" {
 				unit = "conversation step(s)"
+			} else if src.sessionID != "" {
+				unit = "database message(s)"
 			}
 			warnings = append(warnings, fmt.Sprintf("%s: %s: skipped %d invalid or oversized %s", src.agent, src.path, file.badLines, unit))
 		}
@@ -262,11 +286,17 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 		if discovered.cwd != "" {
 			current.session.Cwd = discovered.cwd
 		}
-		if src.agent == "workbuddy" && current.session.Cwd == "" {
+		if src.agent == "cline" || src.agent == "cline-vscode" || src.agent == "roo" {
+			current.loadTaskMetadata()
+		}
+		if src.agent == "kimi" {
+			current.loadKimiState()
+		}
+		if transcriptFormat(src.agent) == "workbuddy" && current.session.Cwd == "" {
 			current.session.Cwd = workBuddyCwd(src.path)
 		}
 		current.root = discovered.root
-		if src.agent == "pi" {
+		if transcriptFormat(src.agent) == "pi" {
 			piIDsByPath[src.path] = current.session.ID
 		}
 		if home := discovered.codexHome; home != "" {
@@ -337,9 +367,9 @@ func (s *Store) ScanReadOnly(extra map[string][]string) ([]Session, []string, Sc
 		}
 		owner := session.ParentID
 		switch {
-		case session.Agent == "pi" && entry.parentRef != "":
-			session.ParentID = piParentID(entry.parentRef, session.Path, piIDsByPath, mounts)
-		case session.Agent == "claude" && owner != "":
+		case transcriptFormat(session.Agent) == "pi" && entry.parentRef != "":
+			session.ParentID = piParentID(session.Agent, entry.parentRef, session.Path, piIDsByPath, mounts)
+		case transcriptFormat(session.Agent) == "claude" && owner != "":
 			if subagentOwner, _ := claudeSubagent(session.Path); subagentOwner != "" {
 				session.ParentID = claudeParentID(session.Path, owner)
 			}
@@ -461,9 +491,9 @@ func (c candidate) preferredTo(other candidate) bool {
 	return c.session.Path < other.session.Path
 }
 
-func piParentID(ref, sourcePath string, byPath map[string]string, mounts windowsMounts) string {
+func piParentID(agent, ref, sourcePath string, byPath map[string]string, mounts windowsMounts) string {
 	if !strings.ContainsAny(ref, `/\`) && !strings.HasSuffix(ref, ".jsonl") {
-		return "pi:" + ref
+		return agent + ":" + ref
 	}
 	path := projectDirectory(ref, sourcePath)
 	if mapped := mounts.localPath(path); mapped != "" {
@@ -482,7 +512,7 @@ func piParentID(ref, sourcePath string, byPath map[string]string, mounts windows
 	name := filepath.Base(strings.ReplaceAll(ref, `\`, "/"))
 	stem := strings.TrimSuffix(name, ".jsonl")
 	if i := strings.LastIndexByte(stem, '_'); i >= 0 && i+1 < len(stem) {
-		return "pi:" + stem[i+1:]
+		return agent + ":" + stem[i+1:]
 	}
 	return ""
 }
@@ -575,6 +605,9 @@ func (s *Store) discover(extra map[string][]string, mounts windowsMounts) ([]dis
 			return
 		}
 		configPath := func(name string) string {
+			if getenv == nil {
+				return ""
+			}
 			value := getenv(name)
 			if remoteWindows {
 				return mounts.localPath(value)
@@ -586,6 +619,8 @@ func (s *Store) discover(extra map[string][]string, mounts windowsMounts) ([]dis
 			codex, claude = configPath("CODEX_HOME"), configPath("CLAUDE_CONFIG_DIR")
 			pi, piSessions = configPath("PI_CODING_AGENT_DIR"), getenv("PI_CODING_AGENT_SESSION_DIR")
 		}
+		addSessionDatabases(home, configPath, add)
+		addClineRoots(home, configPath, add)
 		addProfiles("codex", home, codex)
 		addProfiles("claude", home, claude)
 		add("gemini", filepath.Join(home, ".gemini", "tmp"), false)
@@ -596,7 +631,50 @@ func (s *Store) discover(extra map[string][]string, mounts windowsMounts) ([]dis
 		add("workbuddy", filepath.Join(home, ".workbuddy", "projects"), false)
 		add("workbuddy", filepath.Join(home, ".workbuddy-ai", "projects"), false)
 		add("dsh", filepath.Join(home, ".dsh", "sessions"), false)
+		addOpenClaw := func(state string) {
+			dir := filepath.Join(state, "agents")
+			entries, _ := os.ReadDir(dir)
+			for _, e := range entries {
+				if e.IsDir() {
+					add("openclaw", filepath.Join(dir, e.Name(), "sessions"), false)
+				}
+			}
+		}
+		addOpenClaw(filepath.Join(home, ".openclaw"))
+		add("omp", filepath.Join(home, ".omp", "agent", "sessions"), false)
+		profiles := filepath.Join(home, ".omp", "profiles")
+		entries, _ := os.ReadDir(profiles)
+		for _, e := range entries {
+			if e.IsDir() {
+				add("omp", filepath.Join(profiles, e.Name(), "agent", "sessions"), false)
+			}
+		}
+		for _, loc := range []struct{ agent, folder, variable, subdir string }{
+			{"kimi", ".kimi", "KIMI_SHARE_DIR", "sessions"},
+			{"kimi", ".kimi-code", "KIMI_CODE_HOME", "sessions"},
+			{"cursor", ".cursor", "CURSOR_DATA_DIR", "projects"},
+			{"codebuddy", ".codebuddy", "CODEBUDDY_CONFIG_DIR", "projects"},
+			{"qoder", ".qoder", "QODER_CONFIG_DIR", "projects"},
+			{"qoder-cn", ".qoder-cn", "QODERCN_CONFIG_DIR", "projects"},
+		} {
+			add(loc.agent, filepath.Join(home, loc.folder, loc.subdir), false)
+			if getenv != nil {
+				if dir := configPath(loc.variable); filepath.IsAbs(dir) {
+					add(loc.agent, filepath.Join(dir, loc.subdir), false)
+				}
+			}
+		}
+		add("droid", filepath.Join(home, ".factory", "sessions"), false)
 		if getenv != nil {
+			if dir := configPath("OPENCLAW_STATE_DIR"); filepath.IsAbs(dir) {
+				addOpenClaw(dir)
+			}
+			if dir := configPath("FACTORY_HOME_OVERRIDE"); filepath.IsAbs(dir) {
+				add("droid", filepath.Join(dir, ".factory", "sessions"), false)
+			}
+			if dir := configPath("XDG_DATA_HOME"); filepath.IsAbs(dir) {
+				add("omp", filepath.Join(dir, "omp", "sessions"), false)
+			}
 			if dir := strings.TrimSpace(configPath("WORKBUDDY_CONFIG_DIR")); dir != "" {
 				add("workbuddy", filepath.Join(projectDirectory(dir, home), "projects"), false)
 			}
@@ -654,6 +732,9 @@ func (s *Store) discover(extra map[string][]string, mounts windowsMounts) ([]dis
 			if mapped := mounts.localPath(dir); mapped != "" {
 				dir = mapped
 			}
+			if name := databaseName(agent); name != "" {
+				dir = filepath.Join(dir, name)
+			}
 			add(agent, dir, true)
 		}
 	}
@@ -671,6 +752,14 @@ func (s *Store) discover(extra map[string][]string, mounts windowsMounts) ([]dis
 			root, err := filepath.Abs(dir)
 			if err != nil {
 				root = dir
+			}
+			var databasePath string
+			if databaseName(agent) != "" {
+				databasePath = root
+				root = filepath.Dir(root)
+				if _, statErr := os.Stat(databasePath); os.IsNotExist(statErr) && !dirs[dir] {
+					continue
+				}
 			}
 			platform, distro := locationOf(root)
 			index := len(report.Roots)
@@ -710,9 +799,20 @@ func (s *Store) discover(extra map[string][]string, mounts windowsMounts) ([]dis
 				}
 				continue
 			}
-			var geminiProjects map[string]string
-			if agent == "gemini" {
-				geminiProjects = geminiProjectPaths(root)
+			if databasePath != "" {
+				src := source{agent: agent, path: filepath.Join(root, filepath.Base(databasePath))}
+				if err := s.discoverDatabase(src, index, paths); err != nil {
+					status.State = "partial"
+					warnings = append(warnings, fmt.Sprintf("%s: %s: %v", agent, src.path, err))
+				}
+				continue
+			}
+			var projectPaths map[string]string
+			switch agent {
+			case "gemini":
+				projectPaths = geminiProjectPaths(root)
+			case "kimi":
+				projectPaths = kimiProjectPaths(root)
 			}
 			err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 				if err != nil {
@@ -746,8 +846,12 @@ func (s *Store) discover(extra map[string][]string, mounts windowsMounts) ([]dis
 				if src.isTranscript() {
 					if previous, exists := paths[src]; !exists || (previous.codexHome == "" && codexHome != "") {
 						var cwd string
-						if geminiProjects != nil {
-							cwd = geminiProjects[geminiProjectDir(path)]
+						switch agent {
+						case "gemini":
+							cwd = projectPaths[geminiProjectDir(path)]
+						case "kimi":
+							dir := kimiSessionDir(path)
+							cwd = firstNonEmpty(projectPaths[filepath.Base(dir)], projectPaths[filepath.Base(filepath.Dir(dir))])
 						}
 						paths[src] = discoveredSource{source: src, codexHome: codexHome, cwd: cwd, root: index}
 					}
@@ -765,6 +869,12 @@ func (s *Store) discover(extra map[string][]string, mounts windowsMounts) ([]dis
 		out = append(out, file.discoveredSource)
 	}
 	for src, discovered := range paths {
+		// WorkBuddy can set CODEBUDDY_CONFIG_DIR to its own home.
+		if src.agent == "codebuddy" {
+			if _, shared := paths[source{agent: "workbuddy", path: src.path}]; shared {
+				continue
+			}
+		}
 		if src.compressed() {
 			if _, exists := paths[source{agent: src.agent, path: src.path[:len(src.path)-len(".zst")]}]; exists {
 				continue

@@ -228,6 +228,123 @@ func TestResponsesGatewayWithOptionalCatalog(t *testing.T) {
 	post("/api/connections", draft, 400)
 }
 
+func TestSubscriptionCatalogAndIconOverride(t *testing.T) {
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"data":[{"id":"codex/a","owned_by":"codex"},{"id":"codex/b"},
+			{"id":"codex/c","owned_by":"copilot"},{"id":"chatgpt-api/d","owned_by":"chatgpt-api"}]}`)
+	}))
+	defer gateway.Close()
+	a, err := New(nil, t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	draft := `{"preset":"gateway","subscription":"codex","icon":"openai","iconOverride":"ollama",
+		"billingMode":"subscription","gatewayApi":"responses","baseUrl":"` + gateway.URL + `/v1","name":"ChatGPT"}`
+	raw := reviewTestRequest(t, a, http.MethodPost, "/api/connections", draft)
+	var saved modelConnection
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil || saved.IconOverride != "ollama" || isLocalFreeConnection(saved) {
+		t.Fatalf("display icon must not change billing: %s (%v)", raw, err)
+	}
+	for _, request := range []string{draft, `{"id":"` + saved.ID + `"}`} {
+		models := reviewTestRequest(t, a, http.MethodPost, "/api/models", request)
+		if strings.TrimSpace(models) != `[{"id":"codex/a","owned_by":"codex"},{"id":"codex/b"}]` {
+			t.Fatalf("unexpected subscription catalog: %s", models)
+		}
+	}
+}
+
+func TestSavedEndpointsShareOnlyAuthorizedKey(t *testing.T) {
+	a, err := New(nil, t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	var calls atomic.Int32
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.URL.Path {
+		case "/chat/v1/chat/completions":
+			if r.Header.Get("Authorization") != "Bearer fixture-key" {
+				t.Error("missing Chat key")
+			}
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		case "/native/v1/messages":
+			if r.Header.Get("x-api-key") != "fixture-key" {
+				t.Error("missing Messages key")
+			}
+			fmt.Fprint(w, `{"content":[{"type":"text","text":"ok"}]}`)
+		case "/other/v1/responses":
+			if r.Header.Get("Authorization") != "" {
+				t.Error("sent a saved key to an unconfigured endpoint")
+			}
+			fmt.Fprint(w, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+		}
+	}))
+	defer gateway.Close()
+
+	post := func(path string, body any, status int) string {
+		t.Helper()
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		a.routes(http.NotFoundHandler(), "", "").ServeHTTP(w, httptest.NewRequest("POST", path, strings.NewReader(string(data))))
+		if w.Code != status || strings.Contains(w.Body.String(), "fixture-key") {
+			t.Fatalf("%s returned %d, want %d", path, w.Code, status)
+		}
+		return w.Body.String()
+	}
+	const save = "/api/connections"
+	chat, native := gateway.URL+"/chat/v1", gateway.URL+"/native/v1"
+	draft := map[string]any{
+		"preset": "gateway", "name": "Fixture", "gatewayApi": "chat", "baseUrl": chat,
+		"model": "mock", "apiKey": "fixture-key", "otherEndpoints": map[string]string{"anthropic": native + "/messages"},
+	}
+	var saved modelConnection
+	if err := json.Unmarshal([]byte(post(save, draft, 200)), &saved); err != nil || saved.OtherEndpoints["anthropic"] != native {
+		t.Fatalf("endpoint did not round-trip: %v", err)
+	}
+	draft["id"] = saved.ID
+	delete(draft, "apiKey")
+	post("/api/models", map[string]any{"id": saved.ID, "test": true}, 200)
+	draft["gatewayApi"], draft["baseUrl"] = "anthropic", native
+	draft["otherEndpoints"] = map[string]string{"chat": chat}
+	draft["test"] = true
+	post("/api/models", draft, 200)
+	defaultConfig, err := a.connectionConfig(saved.ID)
+	if err != nil || defaultConfig.BaseURL != chat || calls.Load() != 2 {
+		t.Fatal("testing changed the default or called an extra endpoint")
+	}
+	delete(draft, "test")
+	post(save, draft, 200)
+	post("/api/models", map[string]any{"id": saved.ID, "test": true}, 200)
+	config, err := a.connectionConfig(saved.ID)
+	if err != nil || config.BaseURL != native || config.Provider != "gateway-anthropic" || config.APIKey != "fixture-key" {
+		t.Fatal("changing the default lost the saved endpoint or its key")
+	}
+	draft["otherEndpoints"] = map[string]string{"responses": gateway.URL + "/other/v1"}
+	post(save, draft, 400)
+	draft["otherEndpoints"] = map[string]string{"chat": "http://192.0.2.1/v1"}
+	post(save, draft, 400)
+	draft["otherEndpoints"] = map[string]string{"anthropic": chat}
+	post(save, draft, 400)
+	delete(draft, "otherEndpoints")
+	post(save, draft, 200)
+	post("/api/models", map[string]any{"id": saved.ID, "test": true}, 200)
+	draft["gatewayApi"], draft["baseUrl"], draft["test"] = "responses", gateway.URL+"/other/v1", true
+	post("/api/models", draft, 200)
+	if calls.Load() != 5 {
+		t.Fatalf("expected five explicit tests, got %d calls", calls.Load())
+	}
+}
+
 func TestModelConnectionFlow(t *testing.T) {
 	data := t.TempDir()
 	a, err := New(nil, data, false)
@@ -343,6 +460,10 @@ func TestModelConnectionFlow(t *testing.T) {
 	if strings.Contains(w.Body.String(), secret) {
 		t.Fatal("save response contains API key")
 	}
+	listing := request("GET", "/api/connections", nil, 200).Body.String()
+	if !strings.Contains(listing, `"keyHint":"fak…rker"`) || strings.Contains(listing, secret) {
+		t.Fatal("the provider list must show only a masked key hint")
+	}
 	var stored string
 	if err := a.db.QueryRow("SELECT content FROM settings WHERE name=?", "model:"+profile.ID).Scan(&stored); err != nil || strings.Contains(stored, secret) {
 		t.Fatalf("settings must omit the API key: %v", err)
@@ -380,12 +501,16 @@ func TestModelConnectionFlow(t *testing.T) {
 		t.Fatalf("a restart should retain the profile and its saved key: %v", err)
 	}
 	profile.Disabled = true
+	profile.KeyHint = "untrusted-display-only"
 	w = request("POST", "/api/connections", profile, 200)
 	if err := json.Unmarshal(w.Body.Bytes(), &profile); err != nil || !profile.Disabled || profile.Ready || !profile.HasKey {
 		t.Fatalf("disabling a provider should keep its key while marking it not ready: %s", w.Body.String())
 	}
 	if _, err := a.connectionConfig(profile.ID); err == nil {
 		t.Fatal("disabled provider must not be usable for model calls")
+	}
+	if err := a.db.QueryRow("SELECT content FROM settings WHERE name=?", "model:"+profile.ID).Scan(&stored); err != nil || strings.Contains(stored, "keyHint") {
+		t.Fatalf("display-only key hint persisted in settings: %v", err)
 	}
 	profile.Disabled = false
 	profile.ReasoningEffort = "low"

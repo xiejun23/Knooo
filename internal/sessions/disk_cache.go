@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -40,6 +41,14 @@ type diskCacheEntry struct {
 	BodyLast     string
 }
 
+func (entry diskCacheEntry) source() source {
+	src := source{agent: entry.Agent, path: entry.Path}
+	if databaseName(src.agent) != "" {
+		src.sessionID = entry.Session.ID
+	}
+	return src
+}
+
 // SetCachePath configures a persistent disk cache file used to speed up cold restarts.
 func (s *Store) SetCachePath(path string) {
 	s.mu.Lock()
@@ -64,6 +73,67 @@ func (s *Store) ensureDiskCacheLoaded() {
 	}
 }
 
+// ReadCachedSessionHeaders reads persisted session metadata headers from the disk cache
+// without opening the exclusive session-bodies archive database.
+func ReadCachedSessionHeaders(cachePath string) ([]Session, bool) {
+	if strings.TrimSpace(cachePath) == "" {
+		return nil, false
+	}
+	for _, path := range []string{cachePath + ".index", cachePath} {
+		if sessions, ok := readCachedSessionHeadersFile(path); ok {
+			return sessions, true
+		}
+	}
+	return nil, false
+}
+
+func readCachedSessionHeadersFile(path string) ([]Session, bool) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer file.Close()
+	dec, err := zstd.NewReader(file, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+	if err != nil {
+		return nil, false
+	}
+	defer dec.Close()
+	decoder := gob.NewDecoder(dec)
+	var payload diskCachePayload
+	if err := decoder.Decode(&payload); err != nil {
+		return nil, false
+	}
+	var out []Session
+	switch payload.Version {
+	case legacySessionCacheVersion:
+		out = make([]Session, 0, len(payload.Entries))
+		for _, entry := range payload.Entries {
+			if entry.Session.ID != "" {
+				entry.Session.Messages = nil
+				out = append(out, entry.Session)
+			}
+		}
+	case sessionCacheVersion, archiveCacheVersion:
+		if payload.EntryCount < 0 || len(payload.Entries) != 0 {
+			return nil, false
+		}
+		out = make([]Session, 0, payload.EntryCount)
+		for range payload.EntryCount {
+			var entry diskCacheEntry
+			if err := decoder.Decode(&entry); err != nil {
+				return nil, false
+			}
+			if entry.Session.ID != "" {
+				entry.Session.Messages = nil
+				out = append(out, entry.Session)
+			}
+		}
+	default:
+		return nil, false
+	}
+	return out, len(out) > 0
+}
+
 func (s *Store) readDiskCache(path string) bool {
 	file, err := os.Open(path)
 	if err != nil {
@@ -84,7 +154,7 @@ func (s *Store) readDiskCache(path string) bool {
 	switch payload.Version {
 	case legacySessionCacheVersion:
 		for _, entry := range payload.Entries {
-			entries[source{agent: entry.Agent, path: entry.Path}] = entry
+			entries[entry.source()] = entry
 		}
 	case sessionCacheVersion, archiveCacheVersion:
 		if payload.EntryCount < 0 || len(payload.Entries) != 0 {
@@ -104,7 +174,7 @@ func (s *Store) readDiskCache(path string) bool {
 					return false
 				}
 			}
-			entries[source{agent: entry.Agent, path: entry.Path}] = entry
+			entries[entry.source()] = entry
 		}
 		if len(entries) != payload.EntryCount {
 			return false
@@ -220,21 +290,25 @@ func (src source) refreshWithDisk(old *cachedFile, disk *diskCacheEntry) (*cache
 				}
 			}
 			if matched {
-				return &cachedFile{
-					info:            info,
-					wal:             walInfo,
-					badLines:        disk.BadLines,
-					messageRevision: disk.Revision,
-					parsed: candidate{
-						session:   disk.Session,
-						updated:   disk.Updated,
-						parentRef: disk.ParentRef,
-					},
-				}, false, nil
+				return disk.restore(info, walInfo), false, nil
 			}
 		}
 	}
 	file, err := src.refresh(old)
 	changed := err == nil && file != nil && file != old
 	return file, changed, err
+}
+
+func (disk diskCacheEntry) restore(info, walInfo os.FileInfo) *cachedFile {
+	return &cachedFile{
+		info:            info,
+		wal:             walInfo,
+		badLines:        disk.BadLines,
+		messageRevision: disk.Revision,
+		parsed: candidate{
+			session:   disk.Session,
+			updated:   disk.Updated,
+			parentRef: disk.ParentRef,
+		},
+	}
 }

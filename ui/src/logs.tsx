@@ -16,12 +16,13 @@ import { EagleLoading } from './eagle';
 import { Pagination } from './pagination';
 
 const areas = {
+ observer: { label: 'AI 记忆', hint: '观察模型与记忆提炼' },
  review: { label: '工作回顾', hint: '自动提炼与回顾校验' },
  scan: { label: '会话扫描', hint: '本地与 WSL 会话发现' },
  model: { label: '模型连接', hint: '连通性测试与模型列表' },
 } as const;
 
-const areaOrder: Array<keyof typeof areas> = ['review', 'scan', 'model'];
+const areaOrder: Array<keyof typeof areas> = ['review', 'observer', 'scan', 'model'];
 
 const levels = {
  error: '错误',
@@ -329,11 +330,11 @@ export function PlatformLogs({ api, sessions, reviewOnly, open }: {
  const counts = data?.counts ?? {
   all: 0,
   levels: { error: 0, warning: 0, info: 0 },
-  areas: { review: 0, scan: 0, model: 0 },
+  areas: { review: 0, scan: 0, model: 0, observer: 0 },
  };
 
  const levelTotal = counts.levels.error + counts.levels.warning + counts.levels.info;
- const areaTotal = counts.areas.review + counts.areas.scan + counts.areas.model;
+ const areaTotal = areaOrder.reduce((sum,id)=>sum+counts.areas[id],0);
 
  const levelItems: Array<{ id: LevelId | ''; label: string; count: number }> = [
   { id: '', label: '全部级别', count: levelTotal },

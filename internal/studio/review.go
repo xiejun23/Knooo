@@ -170,6 +170,7 @@ func (a *app) reviewModel() (string, error) {
 
 const reviewSettingsQuery = `SELECT
 	COALESCE((SELECT content FROM settings WHERE name='review_model'), ''),
+	COALESCE((SELECT content FROM settings WHERE name='review_model_id'), ''),
 	COALESCE((SELECT content FROM settings WHERE name='review_window_days'), '0')`
 
 func validReviewWindowDays(days int) bool {
@@ -189,31 +190,32 @@ func parseReviewWindowDays(raw string) (int, error) {
 	return days, nil
 }
 
-func (a *app) reviewSettings(ctx context.Context) (string, int, error) {
-	var id, raw string
-	if err := a.db.QueryRowContext(ctx, reviewSettingsQuery).Scan(&id, &raw); err != nil {
-		return "", 0, err
+func (a *app) reviewSettings(ctx context.Context) (string, string, int, error) {
+	var id, model, raw string
+	if err := a.db.QueryRowContext(ctx, reviewSettingsQuery).Scan(&id, &model, &raw); err != nil {
+		return "", "", 0, err
 	}
 	days, err := parseReviewWindowDays(raw)
-	return id, days, err
+	return id, model, days, err
 }
 
 func (a *app) getReviewModel(w http.ResponseWriter, r *http.Request) {
-	id, days, err := a.reviewSettings(r.Context())
+	id, model, days, err := a.reviewSettings(r.Context())
 	if errors.Is(err, errReviewWindowInvalid) {
-		jsonReply(w, map[string]any{"connectionId": id, "settingsError": err.Error()})
+		jsonReply(w, map[string]any{"connectionId": id, "model": model, "settingsError": err.Error()})
 		return
 	}
 	if err != nil {
 		http.Error(w, "无法读取自动工作回顾设置", http.StatusInternalServerError)
 		return
 	}
-	jsonReply(w, map[string]any{"connectionId": id, "maxAgeDays": days})
+	jsonReply(w, map[string]any{"connectionId": id, "model": model, "maxAgeDays": days})
 }
 
 func (a *app) setReviewModel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ConnectionID *string `json:"connectionId"`
+		Model        *string `json:"model"`
 		MaxAgeDays   *int    `json:"maxAgeDays"`
 	}
 	if !decode(w, r, &body) {
@@ -224,8 +226,16 @@ func (a *app) setReviewModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := *body.ConnectionID
+	var model string
+	if body.Model != nil {
+		model = strings.TrimSpace(*body.Model)
+	}
+	if id == "" && model != "" {
+		http.Error(w, "请为回顾模型选择供应商", http.StatusBadRequest)
+		return
+	}
 	if id != "" {
-		config, err := a.connectionConfig(id)
+		config, err := a.connectionModelConfig(id, model)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -250,10 +260,14 @@ func (a *app) setReviewModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	var previousID, rawDays string
-	if err := tx.QueryRowContext(ctx, reviewSettingsQuery).Scan(&previousID, &rawDays); err != nil {
+	var previousID, previousModel, rawDays string
+	if err := tx.QueryRowContext(ctx, reviewSettingsQuery).Scan(&previousID, &previousModel, &rawDays); err != nil {
 		http.Error(w, "无法读取自动工作回顾设置", http.StatusInternalServerError)
 		return
+	}
+	// Older clients can update the review window without clearing a pinned model.
+	if body.Model == nil && id != "" && id == previousID {
+		model = previousModel
 	}
 	if body.MaxAgeDays == nil {
 		days, err = parseReviewWindowDays(rawDays)
@@ -262,12 +276,13 @@ func (a *app) setReviewModel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO settings VALUES('review_model',?),('review_window_days',?)
-		ON CONFLICT(name) DO UPDATE SET content=excluded.content`, id, strconv.Itoa(days)); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO settings VALUES('review_model',?),('review_model_id',?),('review_window_days',?)
+		ON CONFLICT(name) DO UPDATE SET content=excluded.content`, id, model, strconv.Itoa(days)); err != nil {
 		http.Error(w, "无法保存自动工作回顾设置", http.StatusInternalServerError)
 		return
 	}
-	if id != "" && id != previousID {
+	targetChanged := id != previousID || model != previousModel
+	if id != "" && targetChanged {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM review_failures`); err != nil {
 			http.Error(w, "无法保存自动工作回顾设置", http.StatusInternalServerError)
 			return
@@ -278,17 +293,20 @@ func (a *app) setReviewModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.wakeReview(true)
-	if id != previousID {
+	if targetChanged {
 		a.keys.Lock()
 		prevProfile, prevFound := a.loadSavedModelConnection(previousID)
 		nextProfile, nextFound := a.loadSavedModelConnection(id)
 		a.keys.Unlock()
-		formatTarget := func(p modelConnection, found bool, rawID string) string {
+		formatTarget := func(p modelConnection, found bool, rawID, selected string) string {
 			if rawID == "" {
 				return "未配置"
 			}
 			if !found {
 				return rawID
+			}
+			if selected != "" {
+				p.Model = selected
 			}
 			if p.Model != "" {
 				return fmt.Sprintf("%s / %s", p.Name, p.Model)
@@ -303,13 +321,13 @@ func (a *app) setReviewModel(w http.ResponseWriter, r *http.Request) {
 			Area:    "review",
 			Level:   "info",
 			Action:  action,
-			Message: fmt.Sprintf("当前设置：%s（原：%s）", formatTarget(nextProfile, nextFound, id), formatTarget(prevProfile, prevFound, previousID)),
+			Message: fmt.Sprintf("当前设置：%s（原：%s）", formatTarget(nextProfile, nextFound, id, model), formatTarget(prevProfile, prevFound, previousID, previousModel)),
 		})
 	}
 	if id != "" {
 		a.startReview()
 	}
-	jsonReply(w, map[string]any{"connectionId": id, "maxAgeDays": days})
+	jsonReply(w, map[string]any{"connectionId": id, "model": model, "maxAgeDays": days})
 }
 
 func (a *app) retryReview(w http.ResponseWriter, r *http.Request) {
@@ -324,13 +342,17 @@ func (a *app) retryReview(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无法重新提炼该会话", http.StatusBadRequest)
 		return
 	}
-	id, _, err := a.reviewSettings(r.Context())
+	id, model, _, err := a.reviewSettings(r.Context())
 	if err != nil {
 		http.Error(w, "无法读取自动工作回顾设置", http.StatusInternalServerError)
 		return
 	}
 	if id == "" {
 		http.Error(w, "请先在「本机设置」中选择自动工作回顾的默认供应商", http.StatusBadRequest)
+		return
+	}
+	if _, err := a.connectionModelConfig(id, model); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	a.ensureSessionIndex()
@@ -500,7 +522,7 @@ func (a *app) processReviews(ctx context.Context, scan bool) {
 	// Requests arriving after this point can be missing from this run's snapshot.
 	a.review.yieldToManual = false
 	a.review.Unlock()
-	id, maxAgeDays, err := a.reviewSettings(ctx)
+	id, modelID, maxAgeDays, err := a.reviewSettings(ctx)
 	if err != nil {
 		a.reviewFailure(ctx, "无法读取自动工作回顾设置，请在本机设置中重新保存", true)
 		return
@@ -508,7 +530,7 @@ func (a *app) processReviews(ctx context.Context, scan bool) {
 	if id == "" || ctx.Err() != nil {
 		return
 	}
-	config, err := a.connectionConfig(id)
+	config, err := a.taskModelConfig(id, modelID, usageReview)
 	if err != nil {
 		a.reviewFailure(ctx, err.Error(), true)
 		return
@@ -517,9 +539,43 @@ func (a *app) processReviews(ctx context.Context, scan bool) {
 		a.reviewFailure(ctx, "请先为连接保存默认模型 ID", true)
 		return
 	}
-	if budget, err := a.usageBudgetStatus(ctx, time.Now()); err == nil && budget.Exceeded && !budget.Free {
-		a.reviewFailure(ctx, budgetExceededMessage(budget), false)
+	profile, err := a.readSavedModelConnection(id)
+	if err != nil {
+		a.reviewFailure(ctx, "无法读取工作回顾供应商", true)
 		return
+	}
+	concurrency := reviewConcurrency
+	paused := errors.New("工作回顾额度暂停")
+	if !isLocalFreeConnection(profile) {
+		check := func(ctx context.Context) (usageBudget, error) {
+			b, err := a.usageSpending(ctx, time.Now(), usageReview, true)
+			if err != nil {
+				a.reviewFailure(ctx, "无法读取工作回顾费用额度，已暂停付费回顾", false)
+				return b, paused
+			}
+			if b.Exceeded {
+				a.reviewFailure(ctx, budgetExceededMessage(b), false)
+				return b, paused
+			}
+			return b, nil
+		}
+		budget, err := check(ctx)
+		if err != nil {
+			return
+		}
+		// The next billable request, including a correction, must see the previous receipt.
+		if budget.BudgetAmount > 0 {
+			concurrency = 1
+		}
+		config.BeforeRequest = func(ctx context.Context) error {
+			b, err := check(ctx)
+			if err == nil && b.BudgetAmount > 0 && concurrency > 1 {
+				// A new limit was set during this parallel run. Drain it and resume serially.
+				a.wakeReview(false)
+				return paused
+			}
+			return err
+		}
 	}
 	if scan && a.reader != nil {
 		a.refresh.Lock()
@@ -579,7 +635,7 @@ func (a *app) processReviews(ctx context.Context, scan bool) {
 	consecutiveRejected := 0
 	failed := false
 	for next := 0; ; {
-		for len(running) < reviewConcurrency && next < len(items) && ctx.Err() == nil {
+		for len(running) < concurrency && next < len(items) && ctx.Err() == nil {
 			item := items[next]
 			next++
 			revision := revisions[item.ID]
@@ -682,6 +738,8 @@ func (a *app) processReviews(ctx context.Context, scan bool) {
 		if ctx.Err() == nil {
 			switch {
 			case errors.Is(err, errReviewChanged):
+			case errors.Is(err, paused):
+				failed, next = true, len(items)
 			case errors.Is(err, distill.ErrReviewResponse):
 				if a.review.rejected == nil {
 					a.review.rejected = make(map[string]reviewIssue)
@@ -753,7 +811,11 @@ func (a *app) reviewFailure(ctx context.Context, message string, settings bool) 
 }
 
 func (a *app) saveReview(ctx context.Context, id, revision string, checkpoint reviewCheckpoint, previous storedReview) (storedReview, error) {
-	return writeReview(ctx, a.db, id, revision, checkpoint, previous)
+	saved, err := writeReview(ctx, a.db, id, revision, checkpoint, previous)
+	if err == nil {
+		_ = a.syncSessionMemory(ctx, id)
+	}
+	return saved, err
 }
 
 func writeReview(ctx context.Context, db interface {
@@ -967,13 +1029,14 @@ func reviewOutsideWindow(item sessions.Session, maxAgeDays int, now time.Time) b
 }
 
 func (a *app) reviews(w http.ResponseWriter, r *http.Request) {
-	id, maxAgeDays, settingsErr := a.reviewSettings(r.Context())
+	id, model, maxAgeDays, settingsErr := a.reviewSettings(r.Context())
 	result := struct {
 		ConnectionID  string        `json:"connectionId"`
+		Model         string        `json:"model"`
 		Error         string        `json:"error,omitempty"`
 		SettingsError bool          `json:"settingsError,omitempty"`
 		Entries       []reviewEntry `json:"entries"`
-	}{ConnectionID: id, Entries: []reviewEntry{}}
+	}{ConnectionID: id, Model: model, Entries: []reviewEntry{}}
 	query := r.URL.Query()
 	from, to, err := reviewWindow(query)
 	if err != nil {

@@ -1,4 +1,4 @@
-.PHONY: help dev ui-install ui-build build test vet package-win package-mac clean
+.PHONY: help dev ui-install ui-build build test vet package-win package-mac clean site-screenshots site-prepare site-deploy site-release
 
 VERSION := $(shell cat VERSION)
 
@@ -36,3 +36,15 @@ package-mac: ui-build ## 在 macOS 上构建 Intel 与 Apple 芯片通用 DMG
 
 clean: ## 清理本地构建产物
 	rm -rf build ui/dist
+
+site-screenshots: ## 用 ego-browser 抓取官网演示截图（需设置 KNOOO_URL）
+	@test -n "$(KNOOO_URL)" || (echo "请设置 KNOOO_URL=<Knooo 演示地址>" >&2; exit 1)
+	bash packaging/capture-site-screenshots.sh "$(KNOOO_URL)" "website/assets/v$(VERSION)"
+
+site-prepare: ## 下载当前 Release 安装包并准备官网版本目录
+	bash packaging/prepare-site.sh
+
+site-deploy: ## 增量同步官网到宝塔并清理旧版本
+	bash packaging/deploy-site.sh
+
+site-release: site-prepare site-deploy ## 准备并发布当前版本官网

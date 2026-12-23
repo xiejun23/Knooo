@@ -1,16 +1,25 @@
-export type Preset = { id: string; name: string; baseUrl: string };
+export type Preset = { id: string; name: string; baseUrl: string; defaultModel?: string };
 
 export const protocolLabels = {
- chat: 'Chat Completions',
- responses: 'Responses',
+ chat: 'OpenAI Chat Completions',
+ responses: 'OpenAI Responses',
  anthropic: 'Anthropic Messages',
  gemini: 'Gemini API',
 } as const;
 
 export type APIProtocol = keyof typeof protocolLabels;
-export type GatewayAPI = 'chat' | 'responses';
+export type EndpointAddresses = Partial<Record<APIProtocol, string>>;
+export const endpointProtocols: APIProtocol[] = ['chat', 'responses', 'anthropic', 'gemini'];
 
 export type ReasoningEffort = '' | 'none' | 'low' | 'medium' | 'high';
+
+export type Model = {
+ id: string;
+ display_name?: string;
+ owned_by?: string;
+ context_window?: number;
+ max_output_tokens?: number;
+};
 
 export const reasoningOptions: { id: ReasoningEffort; label: string; badge: string }[] = [
  { id: '', label: '默认', badge: '' },
@@ -26,7 +35,7 @@ export function reasoningBadgeLabel(effort?: ReasoningEffort): string {
 
 export function billingBadgeInfo(profile: Profile): { label: string; kind: 'free' | 'subscription' | 'payg' } {
  const mode = profile.billingMode;
- if (mode === 'free' || (profile.preset === 'gateway' && (profile.icon === 'ollama' || profile.icon === 'lmstudio' || /:(11434|1234)\b/.test(profile.baseUrl)))) {
+ if (mode === 'free' || (!mode && profile.preset === 'gateway' && (profile.icon === 'ollama' || profile.icon === 'lmstudio' || /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):(?:11434|1234)(?:\/|$)/i.test(profile.baseUrl)))) {
   return { label: '本地免费', kind: 'free' };
  }
  if (mode === 'subscription') {
@@ -36,9 +45,9 @@ export function billingBadgeInfo(profile: Profile): { label: string; kind: 'free
   }
   if (profile.planName) return { label: profile.planName, kind: 'subscription' };
   if (profile.planPrice && profile.planPrice > 0) return { label: `套餐 ${sym}${profile.planPrice}/月`, kind: 'subscription' };
-  return { label: '套餐订阅', kind: 'subscription' };
+  return { label: '订阅', kind: 'subscription' };
  }
- return { label: '按量 API', kind: 'payg' };
+ return { label: '按量付费', kind: 'payg' };
 }
 
 export type BillingMode = '' | 'payg' | 'subscription' | 'free';
@@ -54,9 +63,14 @@ export type Profile = {
  preset: string;
  name: string;
  baseUrl: string;
+ otherEndpoints?: EndpointAddresses;
  model: string;
+ selectedModels?: Model[];
  ready: boolean;
  hasKey?: boolean;
+ keyHint?: string;
+ catalogSize?: number;
+ subscription?: string;
  disabled?: boolean;
  billingMode?: BillingMode;
  planName?: string;
@@ -66,14 +80,15 @@ export type Profile = {
  inputBudget: number;
  outputBudget: number;
  icon?: string;
- gatewayApi?: GatewayAPI;
+ iconOverride?: string;
+ gatewayApi?: APIProtocol;
  apiProtocol?: APIProtocol;
 };
 
 export type GatewayExample = {
  name: string;
  baseUrl: string;
- api: GatewayAPI;
+ api: APIProtocol;
  icon: string;
 };
 
@@ -81,6 +96,7 @@ export type Connections = {
  profiles: Profile[];
  presets: Preset[];
  gatewayExamples: GatewayExample[];
+ subscriptions?: (Omit<GatewayExample, 'baseUrl'> & { id: string })[];
 };
 
 export type ProviderStatus = 'ready' | 'needs-model' | 'needs-key' | 'disabled';
@@ -93,34 +109,48 @@ export type QuickInputAction = {
  apiKey?: string;
 };
 
-export const relayPresets = new Set(['openrouter', 'siliconflow', 'groq', 'together', 'oneapi', 'compatible']);
+const relayPresets = new Set([
+ 'openrouter', 'vercel', 'gmicloud', 'nebius', 'synthetic', 'opencode', 'fireworks',
+ 'siliconflow', 'groq', 'together', 'deepinfra', 'cerebras', 'nvidia', 'modelscope',
+ 'aihubmix', 'ai302', 'cherryin', 'oneapi', 'compatible',
+]);
+const planPresets = new Set(['kimi-code', 'zai-coding']);
 
 export const presetIcons: Readonly<Partial<Record<string, string>>> = {
- openai: 'openai',
  anthropic: 'claude',
- gemini: 'gemini',
- deepseek: 'deepseek',
  dashscope: 'qwen',
  moonshot: 'kimi',
- minimax: 'minimax',
- zhipu: 'zhipu',
- grok: 'grok',
- mistral: 'mistral',
- openrouter: 'openrouter',
- siliconflow: 'siliconflow',
+ 'kimi-code': 'kimi',
+ 'zai-coding': 'zai',
+ 'ollama-cloud': 'ollama',
+ grok: 'xai',
+ oneapi: 'newapi',
+ compatible: 'generic',
+ gateway: 'generic',
 };
 
 const presetKeywords: Readonly<Partial<Record<string, string>>> = {
  openai: 'openai gpt chatgpt',
  anthropic: 'anthropic claude sonnet opus',
  gemini: 'google gemini',
+ vertexai: 'google cloud vertex express 谷歌',
  deepseek: 'deepseek 深度求索',
  dashscope: 'qwen 通义 阿里 百炼 dashscope',
  volcengine: 'volcengine doubao 豆包 火山 字节 ark',
  moonshot: 'kimi moonshot 月之暗面',
+ 'kimi-code': 'kimi moonshot 月之暗面 套餐 订阅 coding',
  minimax: 'minimax minimaxi 海螺',
  zhipu: 'zhipu glm 智谱 bigmodel',
+ zai: 'zai glm 智谱',
+ 'zai-coding': 'zai glm 智谱 套餐 订阅 coding',
  grok: 'grok xai 马斯克',
+ meta: 'llama meta',
+ stepfun: 'step 阶跃星辰',
+ tencentcloud: '混元 hunyuan 腾讯云',
+ baiducloud: '文心一言 ernie 百度千帆',
+ modelscope: '魔搭 阿里',
+ vercel: 'ai gateway',
+ opencode: 'zen',
  mistral: 'mistral codestral',
  openrouter: 'openrouter 聚合 中转',
  siliconflow: 'siliconflow 硅基流动 中转',
@@ -131,32 +161,93 @@ const presetKeywords: Readonly<Partial<Record<string, string>>> = {
  gateway: 'local gateway 本机 网关 ollama lmstudio vllm magpie ccswitch',
 };
 
+function presetEndpoints({ id, baseUrl }: Preset): EndpointAddresses | undefined {
+ if (!baseUrl) return;
+ switch (id) {
+  case 'openai':
+  case 'grok':
+  case 'meta':
+  case 'groq':
+  case 'vercel':
+   return { responses: baseUrl };
+  case 'deepseek':
+   return { responses: baseUrl, anthropic: `${baseUrl}/anthropic/v1` };
+  case 'kimi-code':
+   return { responses: baseUrl, anthropic: baseUrl };
+  case 'gemini':
+   return { chat: `${baseUrl}/openai` };
+  case 'moonshot':
+  case 'minimax':
+   return { anthropic: new URL('/anthropic/v1', baseUrl).href };
+  case 'zhipu':
+  case 'zai':
+   return { anthropic: new URL('/api/anthropic/v1', baseUrl).href };
+ }
+}
+
 export function emptyProfile(preset: Preset): Profile {
  return {
   id: '',
   preset: preset.id,
   name: preset.name,
   baseUrl: preset.baseUrl,
-  model: '',
+  otherEndpoints: presetEndpoints(preset),
+  model: preset.defaultModel ?? '',
+  billingMode: planPresets.has(preset.id) ? 'subscription' : undefined,
   ready: false,
   inputBudget: 24000,
   outputBudget: 4096,
  };
 }
 
-export function resolveIcon(profile: Pick<Profile, 'icon' | 'preset'>): string {
- return profile.icon || presetIcons[profile.preset] || 'generic';
+export function resolveIcon(profile: Pick<Profile, 'icon' | 'iconOverride' | 'preset'>): string {
+ return profile.iconOverride || profile.icon || presetIcons[profile.preset] || profile.preset;
 }
 
 export function resolveProtocol(profile: Pick<Profile, 'preset' | 'gatewayApi' | 'apiProtocol'>): APIProtocol {
  if (profile.preset === 'gateway') return profile.gatewayApi || 'chat';
  if (profile.apiProtocol) return profile.apiProtocol;
+ if (profile.preset === 'vertexai') return 'gemini';
  if (profile.preset === 'anthropic' || profile.preset === 'gemini') return profile.preset;
  return 'chat';
 }
 
-export function providerCategoryLabel(profile: Pick<Profile, 'preset'>): string {
+export function endpointAddresses(profile: Profile): EndpointAddresses {
+ return { ...profile.otherEndpoints, [resolveProtocol(profile)]: profile.baseUrl };
+}
+
+function isLoopback(url: URL) {
+ return url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+}
+
+export function withEndpoint(profile: Profile, protocol: APIProtocol, address: string, makeDefault = false): Profile {
+ const selected = makeDefault ? protocol : resolveProtocol(profile);
+ const addresses = endpointAddresses(profile);
+ addresses[protocol] = address;
+ const baseUrl = addresses[selected] ?? '';
+ let preset = profile.preset;
+ if (preset === 'compatible' || (preset === 'gateway' && !profile.subscription && !profile.icon)) {
+  if (URL.canParse(baseUrl)) preset = isLoopback(new URL(baseUrl)) ? 'gateway' : 'compatible';
+ }
+ delete addresses[selected];
+ for (const option of endpointProtocols) {
+  if (!addresses[option]?.trim()) delete addresses[option];
+ }
+ return {
+  ...profile,
+  preset,
+  baseUrl,
+  otherEndpoints: addresses,
+  gatewayApi: preset === 'gateway' ? selected : undefined,
+  apiProtocol: preset === 'gateway' ? undefined : selected,
+  ...(protocol === selected ? { catalogSize: undefined, ready: false } : {}),
+ };
+}
+
+export function providerCategoryLabel(profile: Pick<Profile, 'preset' | 'subscription'>): string {
+ if (profile.subscription) return 'Magpie 本机网关';
  if (profile.preset === 'gateway') return '本机服务';
+ if (planPresets.has(profile.preset)) return 'API 套餐';
  if (relayPresets.has(profile.preset)) return '中转聚合';
  return '官方直连';
 }
@@ -184,30 +275,62 @@ export function displayEndpoint(baseUrl: string): string {
 }
 
 export function serviceDisplayName(profile: Profile, connections: Connections): string {
+ if (profile.subscription) return connections.subscriptions?.find(item => item.id === profile.subscription)?.name ?? '订阅';
  if (profile.preset === 'gateway') {
-  return connections.gatewayExamples.find(example => example.icon === profile.icon)?.name || '自定义本机服务';
+  return connections.gatewayExamples.find(example => example.icon === profile.icon && example.icon !== 'generic')?.name ||
+   connections.gatewayExamples.find(example => example.baseUrl === profile.baseUrl)?.name || '自定义本机服务';
  }
- if (profile.preset === 'compatible') return '自定义中转站';
+ if (profile.preset === 'compatible') return '自定义供应商';
  return connections.presets.find(preset => preset.id === profile.preset)?.name || profile.preset;
 }
 
-export function buildDirectoryGroups(connections: Connections): {
- id: string;
- name: string;
- hint: string;
- choices: { key: string; profile: Profile; keywords: string }[];
-}[] {
+export function buildDirectoryGroups(connections: Connections) {
  const gateway = connections.presets.find(preset => preset.id === 'gateway');
- const direct = connections.presets.filter(preset => preset.id !== 'gateway' && !relayPresets.has(preset.id));
- const relays = connections.presets.filter(preset => relayPresets.has(preset.id));
+ const magpie = connections.gatewayExamples.find(example => example.icon === 'magpie');
+ const choices = connections.presets
+  .filter(preset => preset.id !== 'gateway' && preset.id !== 'compatible')
+  .map(preset => ({
+   key: preset.id,
+   profile: emptyProfile(preset),
+   keywords: `${preset.name} ${preset.id} ${preset.baseUrl} ${preset.defaultModel ?? ''} ${presetKeywords[preset.id] ?? ''}`,
+  }));
  return [
   {
+   id: 'subscription',
+   name: '订阅',
+   hint: '通过本机 Magpie 使用已登录的账号',
+   choices: gateway && magpie ? (connections.subscriptions ?? []).map(sub => ({
+    key: `subscription:${sub.id}`,
+    profile: {
+     ...emptyProfile(gateway),
+     subscription: sub.id,
+     name: sub.name,
+     icon: sub.icon,
+     baseUrl: magpie.baseUrl,
+     gatewayApi: sub.api,
+     billingMode: 'subscription' as const,
+    },
+    keywords: `${sub.name} ${sub.id} ${sub.icon} 订阅 账号 Magpie`,
+   })) : [],
+  },
+  {
+   id: 'direct',
+   name: '供应商',
+   hint: '模型厂商的 API',
+   choices: choices.filter(({ key }) => !relayPresets.has(key)),
+  },
+  {
+   id: 'relay',
+   name: '中转',
+   hint: '一个密钥，接入多家模型',
+   choices: choices.filter(({ key }) => relayPresets.has(key)),
+  },
+  {
    id: 'local',
-   name: '本机服务',
-   hint: '本机运行的网关与推理服务，通常无需云端密钥',
-   choices: gateway ? [
-    ...connections.gatewayExamples.map(example => ({
-     key: `gateway:${example.icon}`,
+   name: '本机',
+   hint: '在这台电脑上运行',
+   choices: gateway ? connections.gatewayExamples.map(example => ({
+     key: `gateway:${example.name}`,
      profile: {
       ...emptyProfile(gateway),
       name: example.name,
@@ -216,36 +339,7 @@ export function buildDirectoryGroups(connections: Connections): {
       icon: example.icon,
      },
      keywords: `${example.name} ${example.icon} ${example.baseUrl} 本机 网关`,
-    })),
-    {
-     key: 'gateway:custom',
-     profile: emptyProfile({ ...gateway, name: '自定义本机服务' }),
-     keywords: '自定义 本机 网关 local gateway http 127.0.0.1',
-    },
-   ] : [],
-  },
-  {
-   id: 'direct',
-   name: '模型厂商',
-   hint: '直连官方 API',
-   choices: direct.map(preset => ({
-    key: `preset:${preset.id}`,
-    profile: emptyProfile(preset),
-    keywords: `${preset.name} ${preset.id} ${preset.baseUrl} ${presetKeywords[preset.id] ?? ''}`,
-   })),
-  },
-  {
-   id: 'relay',
-   name: '聚合与中转',
-   hint: '多模型聚合平台或 OpenAI 兼容接口',
-   choices: relays.map(preset => {
-    const label = preset.id === 'compatible' ? '自定义中转站' : preset.name;
-    return {
-     key: `preset:${preset.id}`,
-     profile: emptyProfile({ ...preset, name: label }),
-     keywords: `${label} ${preset.id} ${preset.baseUrl} ${presetKeywords[preset.id] ?? ''}`,
-    };
-   }),
+    })) : [],
   },
  ].filter(group => group.choices.length > 0);
 }
@@ -255,10 +349,12 @@ export function matchesConfiguredChoice(choice: Profile, profiles: Profile[]): b
   if (profile.disabled) return false;
   if (choice.preset === 'gateway') {
    if (profile.preset !== 'gateway') return false;
-   if (choice.icon) return profile.icon === choice.icon;
-   return !profile.icon || profile.icon === 'generic';
+   if (choice.subscription || profile.subscription) return choice.subscription === profile.subscription;
+   if (profile.icon && profile.icon !== 'generic') return profile.icon === choice.icon;
+   return !!choice.baseUrl && displayEndpoint(profile.baseUrl) === displayEndpoint(choice.baseUrl);
   }
-  return profile.preset === choice.preset;
+  return profile.preset === choice.preset ||
+   (profile.preset === 'compatible' && !!choice.baseUrl && displayEndpoint(profile.baseUrl) === displayEndpoint(choice.baseUrl));
  });
 }
 
@@ -270,121 +366,86 @@ function deriveHostName(url: URL): string {
 
 export function analyzeQuickInput(raw: string, connections: Connections): QuickInputAction | null {
  const text = raw.trim();
- if (!text) return null;
+ const address = /https?:\/\/[^\s"'<>]+/i.exec(text)?.[0].replace(/[),，。；]+$/, '');
+ const keyToken = /(?:^|\s)(?:api[-_ ]?key|密钥)\s*[:=：]\s*["']?([^\s"'<>]+)/i.exec(text)?.[1] ??
+  text.split(/\s+/).find(token => /^(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{8,})$/.test(token));
 
- // Extract URL and optional key if user pasted both together.
- const urlMatch = /https?:\/\/[^\s"'<>]+/i.exec(text);
- const tokens = text.split(/\s+/).filter(Boolean);
- const keyToken = tokens.find(token =>
-  !token.startsWith('http://') &&
-  !token.startsWith('https://') &&
-  /^(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{8,})$/.test(token),
- );
-
- if (urlMatch) {
-  let parsed: URL;
-  try {
-   parsed = new URL(urlMatch[0]);
-  } catch {
-   return null;
-  }
-  const host = parsed.hostname.toLowerCase();
-  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
-
-  if (isLoopback) {
-   const gateway = connections.presets.find(p => p.id === 'gateway');
+ if (address) {
+  if (!URL.canParse(address)) return null;
+  const url = new URL(address);
+  if (url.username || url.password || url.search || url.hash) return null;
+  const path = url.pathname.replace(/\/+$/, '');
+  const endpoint = /\/(chat\/completions|messages|responses|models(?:\/[^/]+:generateContent)?)$/.exec(path);
+  const basePath = endpoint ? path.slice(0, endpoint.index) : path;
+  const protocol: APIProtocol | undefined = endpoint?.[1] === 'messages' ? 'anthropic' :
+   endpoint?.[1] === 'responses' ? 'responses' :
+   endpoint?.[1] === 'chat/completions' ? 'chat' :
+   endpoint?.[1].endsWith(':generateContent') ? 'gemini' : undefined;
+  if (isLoopback(url)) {
+   const gateway = connections.presets.find(preset => preset.id === 'gateway');
    if (!gateway) return null;
-   const matchedExample = connections.gatewayExamples.find(example => {
-    try {
-     return new URL(example.baseUrl).port === parsed.port && parsed.port !== '';
-    } catch {
-     return false;
-    }
-   });
-   const profile: Profile = matchedExample
-    ? {
-       ...emptyProfile(gateway),
-       name: matchedExample.name,
-       baseUrl: urlMatch[0],
-       gatewayApi: matchedExample.api,
-       icon: matchedExample.icon,
-      }
-    : {
-       ...emptyProfile(gateway),
-       name: parsed.port ? `本机服务 :${parsed.port}` : '自定义本机服务',
-       baseUrl: urlMatch[0],
-       gatewayApi: 'chat',
-      };
+   const example = connections.gatewayExamples.find(item => new URL(item.baseUrl).port === url.port);
+   const profile: Profile = {
+    ...emptyProfile(gateway),
+    name: example?.name ?? '自定义本机服务',
+    baseUrl: url.origin + (basePath || (protocol === 'gemini' ? '/v1beta' : '/v1')),
+    gatewayApi: protocol ?? example?.api ?? 'chat',
+    icon: example?.icon,
+   };
    return {
     kind: 'url',
-    label: matchedExample ? `按本机 ${matchedExample.name} 创建` : '按此本机地址创建网关服务',
-    detail: keyToken ? `${displayEndpoint(urlMatch[0])} · 已自动带入密钥` : displayEndpoint(urlMatch[0]),
+    label: example ? `识别为本机 ${example.name}` : '使用此地址创建本机服务',
+    detail: displayEndpoint(profile.baseUrl),
     profile,
     apiKey: keyToken,
    };
   }
 
-  const matchedPreset = connections.presets.find(preset => {
-   if (preset.id === 'minimax' && (host === 'api.minimax.io' || host === 'api.minimax.chat')) return true;
+  const matches = connections.presets.filter(preset => {
    if (!preset.baseUrl) return false;
-   try {
-    return new URL(preset.baseUrl).hostname.toLowerCase() === host;
-   } catch {
-    return false;
-   }
+   const presetURL = new URL(preset.baseUrl);
+   const presetPath = presetURL.pathname.replace(/\/+$/, '');
+   const miniMaxAlias = preset.id === 'minimax' && ['https://api.minimax.io', 'https://api.minimax.chat'].includes(url.origin);
+   return (presetURL.origin === url.origin || miniMaxAlias) &&
+    (!basePath || !presetPath || basePath === presetPath || basePath.startsWith(presetPath + '/'));
   });
-  if (matchedPreset) {
-   return {
-    kind: 'url',
-    label: `识别为 ${matchedPreset.name}，立即配置`,
-    detail: keyToken ? `${displayEndpoint(urlMatch[0])} · 已自动带入密钥` : displayEndpoint(urlMatch[0]),
-    profile: { ...emptyProfile(matchedPreset), baseUrl: urlMatch[0] },
-    apiKey: keyToken,
-   };
-  }
-
-  const compatible = connections.presets.find(p => p.id === 'compatible');
-  if (!compatible) return null;
+  // Prefer the exact path when multiple products share an origin. A bare shared host is ambiguous.
+  const matched = matches.find(preset => new URL(preset.baseUrl).pathname.replace(/\/+$/, '') === basePath) ??
+   (matches.length === 1 ? matches[0] : undefined);
+  const preset = matched ?? connections.presets.find(item => item.id === 'compatible');
+  if (!preset) return null;
+  const profile: Profile = {
+   ...emptyProfile(preset),
+   otherEndpoints: undefined,
+   name: matched?.name ?? deriveHostName(url),
+   baseUrl: url.origin + (basePath || (matched ? new URL(matched.baseUrl).pathname.replace(/\/+$/, '') : '')),
+   apiProtocol: protocol,
+  };
   return {
    kind: 'url',
-   label: `用此地址新建自定义供应商（${deriveHostName(parsed)}）`,
-   detail: keyToken ? `${displayEndpoint(urlMatch[0])} · 已自动带入密钥` : displayEndpoint(urlMatch[0]),
-   profile: {
-    ...emptyProfile(compatible),
-    name: deriveHostName(parsed),
-    baseUrl: urlMatch[0],
-    apiProtocol: parsed.pathname.includes('/messages') ? 'anthropic' : 'chat',
-   },
+   label: matched ? `识别为 ${matched.name}` : '使用此地址创建自定义供应商',
+   detail: displayEndpoint(profile.baseUrl),
+   profile,
    apiKey: keyToken,
   };
  }
 
- if (keyToken) {
-  let presetId = 'compatible';
-  let label = '识别到 API 密钥，新建自定义供应商';
-  if (keyToken.startsWith('sk-ant-')) {
-   presetId = 'anthropic';
-   label = '识别到 Anthropic 密钥，立即配置 Anthropic';
-  } else if (keyToken.startsWith('sk-or-')) {
-   presetId = 'openrouter';
-   label = '识别到 OpenRouter 密钥，立即配置 OpenRouter';
-  } else if (keyToken.startsWith('AIza')) {
-   presetId = 'gemini';
-   label = '识别到 Google Gemini 密钥，立即配置 Gemini';
-  } else if (keyToken.startsWith('sk-proj-')) {
-   presetId = 'openai';
-   label = '识别到 OpenAI 密钥，立即配置 OpenAI';
-  }
-  const preset = connections.presets.find(p => p.id === presetId) ?? connections.presets.find(p => p.id === 'compatible');
-  if (!preset) return null;
-  return {
-   kind: 'key',
-   label,
-   detail: '已提取密钥，或直接点击下方任意供应商带入此密钥',
-   profile: emptyProfile(preset.id === 'compatible' ? { ...preset, name: '自定义中转站' } : preset),
-   apiKey: keyToken,
-  };
- }
-
- return null;
+ if (!keyToken) return null;
+ const keyProviders = [
+  { prefix: 'sk-ant-', id: 'anthropic' },
+  { prefix: 'sk-or-', id: 'openrouter' },
+  { prefix: 'AIza', id: 'gemini' },
+  { prefix: 'sk-proj-', id: 'openai' },
+ ];
+ const id = keyProviders.find(({ prefix }) => keyToken.startsWith(prefix))?.id;
+ const match = connections.presets.find(preset => preset.id === id);
+ const preset = match ?? connections.presets.find(item => item.id === 'compatible');
+ if (!preset) return null;
+ return {
+  kind: 'key',
+  label: match ? `识别到 ${match.name} 密钥` : '已识别 API 密钥',
+  detail: match ? '配置此供应商，或选择下方其他模板带入密钥。' : '选择一个供应商，或创建自定义配置。',
+  profile: emptyProfile(preset),
+  apiKey: keyToken,
+ };
 }

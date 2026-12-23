@@ -3,8 +3,10 @@ package studio
 import (
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -83,7 +85,7 @@ func (a *app) platformLogs(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	area, level := query.Get("area"), query.Get("level")
 	switch area {
-	case "", "scan", "review", "model":
+	case "", "scan", "review", "model", "observer":
 	default:
 		http.Error(w, "无效的日志模块", http.StatusBadRequest)
 		return
@@ -123,7 +125,7 @@ func (a *app) platformLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	counts := platformLogCounts{
 		Levels: map[string]int{"error": 0, "warning": 0, "info": 0},
-		Areas:  map[string]int{"review": 0, "scan": 0, "model": 0},
+		Areas:  map[string]int{"review": 0, "scan": 0, "model": 0, "observer": 0},
 	}
 	matched := events[:0]
 	for _, event := range events {
@@ -194,6 +196,10 @@ func modelProtocolLabel(profile modelConnection, config distill.Config) string {
 		return "本地网关 · Chat Completions"
 	case "gateway-responses":
 		return "本地网关 · Responses"
+	case "gateway-anthropic":
+		return "本地网关 · Anthropic Messages"
+	case "gateway-gemini":
+		return "本地网关 · Gemini API"
 	case "openai":
 		return "OpenAI Chat Completions"
 	case "responses":
@@ -206,8 +212,8 @@ func modelProtocolLabel(profile modelConnection, config distill.Config) string {
 		return "OpenAI 兼容 Chat Completions"
 	}
 	if profile.Preset == "gateway" {
-		if profile.GatewayAPI == "responses" {
-			return "本地网关 · Responses"
+		if profile.GatewayAPI != "" && profile.GatewayAPI != "chat" {
+			return "本地网关 · " + profile.GatewayAPI
 		}
 		return "本地网关 · Chat Completions"
 	}
@@ -297,6 +303,9 @@ func formatModelConnectionChanges(previous, current modelConnection, keyUpdated,
 	if previous.APIProtocol != current.APIProtocol || previous.GatewayAPI != current.GatewayAPI {
 		changes = append(changes, "接口协议")
 	}
+	if !maps.Equal(previous.OtherEndpoints, current.OtherEndpoints) {
+		changes = append(changes, "其他 API 端点")
+	}
 	if previous.BaseURL != current.BaseURL {
 		changes = append(changes, fmt.Sprintf("地址（%s → %s）", safeLogURL(previous.BaseURL), safeLogURL(current.BaseURL)))
 	}
@@ -310,6 +319,9 @@ func formatModelConnectionChanges(previous, current modelConnection, keyUpdated,
 			newModel = "未设置"
 		}
 		changes = append(changes, fmt.Sprintf("默认模型（%s → %s）", oldModel, newModel))
+	}
+	if !slices.Equal(previous.SelectedModels, current.SelectedModels) {
+		changes = append(changes, "已选模型")
 	}
 	if previous.InputBudget != current.InputBudget || previous.OutputBudget != current.OutputBudget {
 		changes = append(changes, fmt.Sprintf("预算（%d/%d → %d/%d）", previous.InputBudget, previous.OutputBudget, current.InputBudget, current.OutputBudget))
@@ -350,6 +362,32 @@ func formatAgentDisplayName(agent, variant string) string {
 		return "Claude Code"
 	case "pi":
 		return "Pi"
+	case "cursor":
+		return "Cursor"
+	case "kimi":
+		return "Kimi Code"
+	case "codebuddy":
+		return "CodeBuddy"
+	case "openclaw":
+		return "OpenClaw"
+	case "omp":
+		return "oh-my-pi"
+	case "droid":
+		return "Factory Droid"
+	case "qoder":
+		return "Qoder"
+	case "qoder-cn":
+		return "Qoder CN"
+	case "hermes":
+		return "Hermes Agent"
+	case "opencode":
+		return "OpenCode"
+	case "cline":
+		return "Cline CLI"
+	case "cline-vscode":
+		return "Cline"
+	case "roo":
+		return "Roo Code"
 	case "workbuddy":
 		return "WorkBuddy"
 	case "dsh":

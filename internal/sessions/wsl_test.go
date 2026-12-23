@@ -188,3 +188,9 @@ func TestPreserveUnavailableCachedSessions(t *testing.T) {
 		t.Fatalf("stopped WSL distro should not preserve sessions, got %d / %d", len(files2), len(byID2))
 	}
 }
+
+func TestWSLHookMountUsesHostPath(t *testing.T) {
+	if got := filepath.ToSlash(WSLProjectPath(`\\wsl.localhost\Ubuntu`, "/mnt/d/Work App/project")); strings.ReplaceAll(got, `\`, "/") != "D:/Work App/project" {
+		t.Fatal(got)
+	}
+}

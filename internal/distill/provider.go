@@ -128,6 +128,11 @@ func requestText(ctx context.Context, config Config, instruction, input string, 
 			config.OnUsage(usage)
 		}
 	}
+	if config.BeforeRequest != nil {
+		if err := config.BeforeRequest(ctx); err != nil {
+			return "", err
+		}
+	}
 	data, err := request(ctx, http.MethodPost, endpoint, headers, bytes.NewReader(body), transport, observe)
 	if err != nil {
 		return "", err
@@ -157,17 +162,16 @@ func thinkingBudgetTokens(effort string) int {
 }
 
 func anthropicThinkingBudget(config Config) int {
-	if strings.EqualFold(strings.TrimSpace(config.Provider), "anthropic") {
+	if protocol, _ := config.protocol(); protocol == "anthropic" {
 		return thinkingBudgetTokens(strings.ToLower(strings.TrimSpace(config.ReasoningEffort)))
 	}
 	return 0
 }
 
 func connection(config Config) (provider, base string, headers http.Header, err error) {
-	provider = strings.ToLower(strings.TrimSpace(config.Provider))
+	provider, gateway := config.protocol()
 	key := strings.TrimSpace(config.APIKey)
-	config.Provider = provider
-	if key == "" && !config.IsGateway() {
+	if key == "" && !gateway {
 		return "", "", nil, errors.New("请填入 API 密钥")
 	}
 	if strings.ContainsAny(key, "\r\n") {
@@ -182,16 +186,20 @@ func connection(config Config) (provider, base string, headers http.Header, err 
 		}
 		headers.Set("Authorization", "Bearer "+key)
 	case "anthropic":
-		if base == "" {
+		if base == "" && !gateway {
 			base = "https://api.anthropic.com/v1"
 		}
-		headers.Set("x-api-key", key)
+		if key != "" {
+			headers.Set("x-api-key", key)
+		}
 		headers.Set("anthropic-version", "2023-06-01")
 	case "gemini":
-		if base == "" {
+		if base == "" && !gateway {
 			base = "https://generativelanguage.googleapis.com/v1beta"
 		}
-		headers.Set("x-goog-api-key", key)
+		if key != "" {
+			headers.Set("x-goog-api-key", key)
+		}
 	case "compatible", "responses", "gateway", "gateway-responses":
 		if key != "" {
 			headers.Set("Authorization", "Bearer "+key)
@@ -203,7 +211,7 @@ func connection(config Config) (provider, base string, headers http.Header, err 
 	if parseErr != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(base, "#") {
 		return "", "", nil, errors.New("请填写不带账号、查询参数或片段的 API 地址")
 	}
-	if config.IsGateway() {
+	if gateway {
 		host := strings.ToLower(u.Hostname())
 		if u.Scheme != "http" || (host != "127.0.0.1" && host != "::1" && host != "localhost") {
 			return "", "", nil, errors.New("本地网关仅接受 HTTP 回环地址，例如 http://127.0.0.1:3425/v1")
@@ -216,8 +224,12 @@ func connection(config Config) (provider, base string, headers http.Header, err 
 		return "", "", nil, errors.New("请填写不带账号、查询参数或片段的 HTTPS API 地址")
 	}
 	base = strings.TrimRight(u.String(), "/")
-	if config.IsGateway() && base == "http://"+u.Host {
-		base += "/v1"
+	if gateway && base == "http://"+u.Host {
+		if provider == "gemini" {
+			base += "/v1beta"
+		} else {
+			base += "/v1"
+		}
 	}
 	for _, suffix := range []string{"/chat/completions", "/models", "/responses", "/messages"} {
 		if strings.HasSuffix(strings.TrimRight(u.EscapedPath(), "/"), suffix) {

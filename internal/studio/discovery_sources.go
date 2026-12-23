@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -351,8 +352,11 @@ func discoverMagpie(path string) []sourceConnection {
 		if protocol == "anthropic" && entry.AuthHeader != "" && entry.AuthHeader != "both" && entry.AuthHeader != "x-api-key" {
 			continue
 		}
-		icon := entry.Icon
-		if !connectionIcon.MatchString(icon) {
+		icon := strings.TrimSuffix(entry.Icon, "-color")
+		if icon == "siliconcloud" {
+			icon = "siliconflow"
+		}
+		if !slices.Contains(connectionIcons, icon) {
 			icon = "magpie"
 		}
 		var model string

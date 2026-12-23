@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
- ArrowDown, ArrowLeft, Check, ChevronDown, ChevronRight, CirclePlus, Cpu, Database,
- Download, Eye, EyeOff, Link2, Lock, Plug, RefreshCw, Save, Search, ShieldCheck, Sparkles, Trash2, Upload, X,
+ ArrowLeft, Check, ChevronRight, CirclePlus, Cpu, Database,
+ Download, Eye, EyeOff, Lock, Plus, Plug, RefreshCw, Save, Search, ShieldCheck, Sparkles, Trash2, Upload, X,
 } from 'lucide-react';
 import { formatMoney } from './usage-trend';
 import { ReportFolder } from './report-folder';
+import type { AgentGroups } from './agents';
+import { McpMemoryPanel } from './mcp-memory';
 import { EagleMark } from './eagle';
 import { dateValue } from './date-range';
 import {
@@ -14,6 +16,8 @@ import {
  buildDirectoryGroups,
  displayEndpoint,
  emptyProfile,
+ endpointAddresses,
+ endpointProtocols,
  matchesConfiguredChoice,
  protocolLabels,
  providerCategoryLabel,
@@ -23,27 +27,18 @@ import {
  resolveIcon,
  resolveProtocol,
  serviceDisplayName,
+ withEndpoint,
  type APIProtocol,
- type BillingMode,
  type Connections,
+ type Model,
  type Profile,
+ type QuickInputAction,
 } from './providers';
-import openai from './assets/models/openai.svg?no-inline';
-import claude from './assets/models/claude.svg?no-inline';
-import gemini from './assets/models/gemini.svg?no-inline';
-import deepseek from './assets/models/deepseek.svg?no-inline';
-import qwen from './assets/models/qwen.svg?no-inline';
-import kimi from './assets/models/kimi.svg?no-inline';
-import minimax from './assets/models/minimax.svg?no-inline';
-import zhipu from './assets/models/zhipu.svg?no-inline';
-import mistral from './assets/models/mistral.svg?no-inline';
-import openrouter from './assets/models/openrouter.svg?no-inline';
-import grok from './assets/models/grok.svg?no-inline';
-import magpie from './assets/models/magpie.svg?no-inline';
-import ollama from './assets/models/ollama.svg?no-inline';
-import lmstudio from './assets/models/lmstudio.svg?no-inline';
-import ccswitch from './assets/models/ccswitch.png?no-inline';
-import siliconflow from './assets/models/siliconflow.svg?no-inline';
+import { ConnectionIcon, ProviderIconPicker } from './provider-icons';
+import { ModelCatalog, selectedModels } from './model-catalog';
+import type { UsageBudget, UsageBudgets } from './budget-ring';
+
+const ObserverProviderSettings = lazy(() => import('./observer').then(m => ({default: m.ObserverProviderSettings})));
 
 export type { Connections, Preset, Profile } from './providers';
 
@@ -62,75 +57,74 @@ type Discovery =
  | { kind: 'loading' }
  | { kind: 'ready'; items: DiscoveredConnection[] }
  | { kind: 'error'; message: string };
-type Model = { id: string; display_name?: string; owned_by?: string; context_window?: number; max_output_tokens?: number };
+type EndpointTest = { kind: 'pending' } | { kind: 'success'; ms: number } | { kind: 'error'; message: string };
+const endpointPaths = {
+ chat: '/chat/completions',
+ responses: '/responses',
+ anthropic: '/messages',
+ gemini: '/models/{model}:generateContent',
+} satisfies Record<APIProtocol, string>;
 type API = <T>(path: string, data?: unknown, signal?: AbortSignal) => Promise<T>;
-type ReviewSettings =
- | { connectionId: string; maxAgeDays: number; settingsError?: never }
- | { connectionId: string; settingsError: string; maxAgeDays?: never };
+type ReviewSettings = {connectionId:string; model:string; maxAgeDays?:number; settingsError?:string};
 
-const connectionIcons = [
- { id: 'generic', name: '通用', src: '' }, { id: 'openai', name: 'OpenAI', src: openai },
- { id: 'claude', name: 'Claude', src: claude }, { id: 'gemini', name: 'Gemini', src: gemini },
- { id: 'deepseek', name: 'DeepSeek', src: deepseek }, { id: 'qwen', name: 'Qwen', src: qwen },
- { id: 'kimi', name: 'Kimi', src: kimi }, { id: 'minimax', name: 'MiniMax', src: minimax },
- { id: 'zhipu', name: '智谱 GLM', src: zhipu }, { id: 'mistral', name: 'Mistral', src: mistral }, { id: 'openrouter', name: 'OpenRouter', src: openrouter },
- { id: 'grok', name: 'Grok', src: grok }, { id: 'magpie', name: 'Magpie', src: magpie },
- { id: 'ollama', name: 'Ollama', src: ollama }, { id: 'lmstudio', name: 'LM Studio', src: lmstudio },
- { id: 'ccswitch', name: 'CC Switch', src: ccswitch }, { id: 'siliconflow', name: '硅基流动', src: siliconflow },
-];
-
-function ConnectionIcon({ id, size = 18 }: { id: string; size?: number }) {
- const src = connectionIcons.find(icon => icon.id === id)?.src;
- return <span className="section-icon connection-icon" aria-hidden="true">
-  {src ? <img src={src} alt="" width={size} height={size}/> : <Link2 size={Math.max(15, size - 2)}/>}
- </span>;
-}
-
-export function SettingsWorkspace({ section, connections, api, onChange, onBudgetChange, demo, downloadBackup, onRestore }: {
- section:'providers'|'system'; connections: Connections; api: API; onChange: () => Promise<void>; onBudgetChange?: () => void; demo: boolean;
- downloadBackup: () => Promise<Blob>; onRestore: () => void;
-}) {
- const [reviewConnectionId, setReviewConnectionId] = useState<string | undefined>(demo ? '' : undefined);
- const [reviewMaxAgeDays, setReviewMaxAgeDays] = useState<number>(0);
+function useReviewSettings(api:API,demo:boolean,budget?:UsageBudget) {
+ const [review,setReview] = useState<ReviewSettings>();
  const [reviewLoadError, setReviewLoadError] = useState('');
- const [reviewWindowError, setReviewWindowError] = useState('');
 
  useEffect(() => {
   if (demo) return;
   const controller = new AbortController();
-  api<ReviewSettings>('review-settings', undefined, controller.signal).then(({ connectionId, maxAgeDays, settingsError }) => {
-   if (!controller.signal.aborted) {
-    setReviewConnectionId(connectionId);
-    setReviewMaxAgeDays(maxAgeDays ?? 0);
-    setReviewLoadError('');
-    setReviewWindowError(settingsError ?? '');
-   }
+  api<ReviewSettings>('review-settings', undefined, controller.signal).then(value => {
+   if (!controller.signal.aborted) setReview(value);
   }).catch(err => {
    if (!controller.signal.aborted) setReviewLoadError(err instanceof Error ? err.message : String(err));
   });
   return () => controller.abort();
  }, [api, demo]);
+ const saved = demo ? {connectionId:budget?.connectionId ?? '',model:budget?.model ?? '',maxAgeDays:30} : review;
 
+ return {saved,setReview,reviewLoadError};
+}
+
+export function ReviewSettingsDialog({api,profiles,demo,budget,close,manage,changed}:{
+ api:API;profiles:Profile[];demo:boolean;budget?:UsageBudget;close:()=>void;manage:()=>void;changed:()=>void;
+}) {
+ const {saved,setReview,reviewLoadError}=useReviewSettings(api,demo,budget);
+ const dialog=useRef<HTMLDialogElement>(null);
+ useEffect(()=>{
+  const node=dialog.current!;
+  node.showModal();
+  return ()=>node.close();
+ },[]);
+ return <dialog className="review-settings-dialog" aria-label="工作回顾设置" ref={dialog}
+  onCancel={event=>{event.preventDefault();if(!dialog.current?.querySelector('[aria-busy=true]'))close();}}>
+  <AutomaticReviewSettings profiles={profiles} api={api} demo={demo} saved={saved} loadError={reviewLoadError} budget={budget}
+   onSaved={setReview} budgetChanged={changed} close={close} manage={manage}/>
+ </dialog>;
+}
+
+export function SettingsWorkspace({ agentGroups, section, connections, api, onChange, budget, onBudgetChange, demo, downloadBackup, onRestore }: {
+ agentGroups:AgentGroups; section:'providers'|'system'; connections: Connections; api: API; onChange: () => Promise<void>; budget?: UsageBudgets; onBudgetChange?: () => void; demo: boolean;
+ downloadBackup: () => Promise<Blob>; onRestore: () => void;
+}) {
+ const {saved,setReview,reviewLoadError}=useReviewSettings(api,demo,budget?.review);
  return <div className="settings-stack">
   {section==='providers' ? <ModelSettings
    connections={connections}
    api={api}
    onChange={onChange}
    demo={demo}
-   reviewConnectionId={reviewConnectionId ?? ''}
+   budget={budget}
+   reviewConnectionId={saved?.connectionId}
   >
   <AutomaticReviewSettings
-   profiles={connections.profiles}
-   api={api}
-   demo={demo}
-   savedConnectionId={reviewConnectionId}
-   savedMaxAgeDays={reviewMaxAgeDays}
-   savedWindowError={reviewWindowError}
-   loadError={reviewLoadError}
-   onSavedChange={(id, days) => { setReviewConnectionId(id); setReviewMaxAgeDays(days); setReviewWindowError(''); onBudgetChange?.(); }}
+   profiles={connections.profiles} api={api} demo={demo} saved={saved} loadError={reviewLoadError}
+   budget={budget?.review} onSaved={setReview} budgetChanged={onBudgetChange}
   />
+  <Suspense fallback={null}><ObserverProviderSettings profiles={connections.profiles} api={api} demo={demo} budget={budget?.observer} budgetChanged={onBudgetChange}/></Suspense>
   </ModelSettings> : <div className="system-preferences">
   <DesktopStartupSettings api={api}/>
+  <McpMemoryPanel api={api} agentGroups={agentGroups}/>
   {!demo && <ReportFolder api={api}/>}
   {!demo && <WorkspaceBackup api={api} download={downloadBackup} onRestore={onRestore}/>}
   </div>}
@@ -268,453 +262,334 @@ const reviewScopeOptions = [
  { days: 0, label: '全部历史' },
 ] as const;
 
-export function AutomaticReviewSettings({
- profiles,
- api,
- demo,
- savedConnectionId,
- savedMaxAgeDays,
- savedWindowError,
- loadError,
- onSavedChange,
-}: {
- profiles: Profile[];
- api: API;
- demo: boolean;
- savedConnectionId?: string;
- savedMaxAgeDays?: number;
- savedWindowError?: string;
- loadError?: string;
- onSavedChange?: (id: string, maxAgeDays: number) => void;
+type SpendingLimit = {
+ period: UsageBudget['budgetPeriod'];
+ currency: UsageBudget['budgetCurrency'];
+ amount: string;
+};
+
+export function budgetSummary(budget: UsageBudget) {
+ const period = budget.budgetPeriod === 'daily' ? '今日' : '本月';
+ const spent = formatMoney(budget.spentAmount, budget.spentCurrency);
+ const cap = budget.pending ? '待设置' : budget.budgetAmount ? formatMoney(budget.budgetAmount, budget.budgetCurrency) : '不限';
+ return period + '已用 ' + spent + ' / ' + cap;
+}
+
+export function useTaskBudget(api: API, purpose: keyof UsageBudgets, budget?: UsageBudget) {
+ const [draft, setDraft] = useState<SpendingLimit>();
+ const limit = draft ?? {
+  period: budget?.budgetPeriod ?? 'monthly',
+  currency: budget?.budgetCurrency ?? 'CNY',
+  amount: budget?.budgetAmount ? String(budget.budgetAmount) : '',
+ };
+ const amount = Number(limit.amount);
+ const dirty = !!draft && !!budget && (budget.pending ? limit.amount !== '' :
+  amount !== budget.budgetAmount || limit.currency !== budget.budgetCurrency || limit.period !== budget.budgetPeriod);
+ async function save() {
+  if (!dirty) return;
+  if (!Number.isFinite(amount) || amount < 0 || amount > 1_000_000) {
+   throw new Error('额度应在 0 到 1,000,000 之间，留空表示不限。');
+  }
+  await api('usage/settings', purpose === 'review'
+   ? { budgetAmount:amount, budgetPeriod:limit.period, budgetCurrency:limit.currency }
+   : { observerBudgetAmount:amount, observerBudgetPeriod:limit.period, observerBudgetCurrency:limit.currency });
+  setDraft(undefined);
+ }
+ return {budget, purpose, limit, setDraft, dirty, save};
+}
+
+export function TaskBudgetFields({ edit, busy, onChange }: {
+ edit: ReturnType<typeof useTaskBudget>; busy:boolean; onChange?:()=>void;
 }) {
- const [internalSaved, setInternalSaved] = useState<string>();
- const [internalDays, setInternalDays] = useState<number>(0);
- const [internalWindowError, setInternalWindowError] = useState('');
- const [selected, setSelected] = useState('');
- const [maxAgeDays, setMaxAgeDays] = useState<number>(30);
- const [budgetPeriod, setBudgetPeriod] = useState<'daily' | 'monthly'>('monthly');
- const [budgetCurrency, setBudgetCurrency] = useState<'CNY' | 'USD'>('CNY');
- const [budgetAmountText, setBudgetAmountText] = useState<string>('');
- const [savedBudget, setSavedBudget] = useState<{ amount: number; currency: 'CNY' | 'USD'; period: 'daily' | 'monthly' }>({ amount: 0, currency: 'CNY', period: 'monthly' });
- const [liveSpend, setLiveSpend] = useState<{ spent: number; currency: 'CNY' | 'USD'; percent: number; health: string; exceeded: boolean }>();
- const [busy, setBusy] = useState(false);
- const [error, setError] = useState('');
- const [status, setStatus] = useState('');
+ const {budget, purpose, limit} = edit;
+ const task = purpose === 'review' ? '工作回顾' : 'AI 记忆';
+ if (!budget) return <p className="review-guard-note">暂未读取到{task}额度，请在用量页面检查。</p>;
+ const tone = budget.pending ? 'yellow' : budget.health === 'red' || budget.health === 'yellow' ? budget.health : 'green';
+ function change(value:SpendingLimit) {edit.setDraft(value);onChange?.();}
+ return <div className="task-budget" role="group" aria-label={task+'费用额度'}>
+  <div className="review-guard-col-head">
+   <ShieldCheck size={14} aria-hidden="true"/>
+   <h3>{task}额度</h3>
+   <span className={`review-guard-meter-val tone-${tone}`}>{budgetSummary(budget)}</span>
+  </div>
+  {budget.budgetAmount > 0 && <div className="review-guard-meter" aria-hidden="true">
+   <span className={`review-guard-meter-fill tone-${tone}`} style={{ transform:'scaleX('+Math.min(1,budget.percent/100)+')' }}/>
+  </div>}
+  <div className="review-guard-budget-controls">
+   <div className="segments review-guard-period" role="group" aria-label={task+'额度周期'}>
+    <button type="button" aria-pressed={limit.period === 'monthly'} disabled={busy} onClick={() => change({...limit,period:'monthly'})}>每月上限</button>
+    <button type="button" aria-pressed={limit.period === 'daily'} disabled={busy} onClick={() => change({...limit,period:'daily'})}>每日上限</button>
+   </div>
+   <div className="budget-input-group">
+    <select value={limit.currency} disabled={busy} aria-label={task+'额度币种'}
+     onChange={e=>change({...limit,currency:e.target.value === 'USD' ? 'USD' : 'CNY'})}>
+     <option value="CNY">¥ CNY</option>
+     <option value="USD">$ USD</option>
+    </select>
+    <input type="number" min="0" max="1000000" step="any" placeholder={budget.pending?'请设置金额':'留空不限'} aria-label={task+'额度金额'} value={limit.amount} disabled={busy}
+     onChange={e=>change({...limit,amount:e.target.value})}/>
+   </div>
+  </div>
+  <div className="budget-presets" role="group" aria-label={task+'常用额度'}>
+   {([
+    {label:'¥5', amount:'5', currency:'CNY'},
+    {label:'¥10', amount:'10', currency:'CNY'},
+    {label:'¥30', amount:'30', currency:'CNY'},
+    {label:'$5', amount:'5', currency:'USD'},
+    {label:'不限', amount:budget.pending?'0':'', currency:limit.currency},
+   ] satisfies (Omit<SpendingLimit,'period'> & {label:string})[]).map(({label,amount,currency})=>
+    <button key={label} type="button" className="budget-preset-btn" disabled={busy}
+     aria-pressed={(!budget.pending || edit.dirty) && Number(limit.amount) === Number(amount) && limit.currency === currency}
+     onClick={()=>change({...limit,amount,currency})}>{label}</button>)}
+  </div>
+  <p className="review-guard-note">{budget.pending ? '请单独设置额度或选择不限，设置前暂停付费调用。' :
+   budget.exceeded && !budget.free ? '额度已用完，'+task+'的付费调用已暂停。' : '达到上限后仅暂停'+task+'的付费调用。'}{budget.unknown>0 && ' 另有 '+budget.unknown+' 次请求费用未知。'}</p>
+ </div>;
+}
 
- const controlled = savedConnectionId !== undefined || onSavedChange !== undefined;
- const saved = controlled ? savedConnectionId : internalSaved;
- const savedDays = controlled ? (savedMaxAgeDays ?? 0) : internalDays;
- const windowError = controlled ? savedWindowError : internalWindowError;
+function AutomaticReviewSettings({ profiles, api, demo, saved, loadError, onSaved, budget, budgetChanged, close, manage }: {
+ profiles:Profile[]; api:API; demo:boolean; saved?:ReviewSettings; loadError:string;
+ onSaved:(s:ReviewSettings)=>void; budget?:UsageBudget; budgetChanged?:()=>void;close?:()=>void;manage?:()=>void;
+}) {
+ const [selected,setSelected] = useState('');
+ const [model,setModel] = useState('');
+ const [maxAgeDays,setMaxAgeDays] = useState(30);
+ const [busy,setBusy] = useState(false);
+ const [error,setError] = useState('');
+ const [status,setStatus] = useState('');
+ const edit = useTaskBudget(api,'review',budget);
+ const savedId = saved?.connectionId;
+ const savedModel = saved?.model ?? '';
+ const savedDays = saved?.maxAgeDays;
+ const windowError = saved?.settingsError;
 
- useEffect(() => {
-  if (demo || controlled) return;
-  const controller = new AbortController();
-  api<ReviewSettings>('review-settings', undefined, controller.signal).then(({ connectionId, maxAgeDays: days, settingsError }) => {
-   if (!controller.signal.aborted) {
-    setInternalSaved(connectionId);
-    setSelected(connectionId);
-    const resolvedDays = settingsError ? 30 : (days ?? (connectionId ? 0 : 30));
-    setInternalDays(days ?? 0);
-    setInternalWindowError(settingsError ?? '');
-    setMaxAgeDays(resolvedDays);
-   }
-  }).catch(err => {
-   if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
-  });
-  return () => controller.abort();
- }, [api, demo, controlled]);
+ useEffect(()=>{
+  setSelected(savedId ?? '');
+  setModel(savedModel);
+  setMaxAgeDays(windowError ? 30 : savedId ? savedDays ?? 0 : savedDays || 30);
+ },[savedId,savedModel,savedDays,windowError]);
 
- useEffect(() => {
-  if (controlled && savedConnectionId !== undefined) {
-   setSelected(savedConnectionId);
-   setMaxAgeDays(savedWindowError ? 30 : (savedConnectionId ? (savedMaxAgeDays ?? 0) : ((savedMaxAgeDays ?? 0) || 30)));
-  }
- }, [controlled, savedConnectionId, savedMaxAgeDays, savedWindowError]);
+ const chosen = profiles.find(p=>p.id===selected);
+ const choices = chosen ? selectedModels(chosen) : [];
+ const savedProfile = profiles.find(p=>p.id===savedId);
+ const available = !!chosen?.ready && !chosen.disabled && !!chosen.model;
+ const validChoice = !model || choices.some(m=>m.id===model);
+ const active = !!savedProfile?.ready && !savedProfile.disabled && !!savedProfile.model &&
+  (!savedModel || selectedModels(savedProfile).some(m=>m.id===savedModel));
+ const blocked = !!budget && !budget.free && (budget.exceeded || budget.pending);
+ const statusLabel = windowError ? '配置异常' : !savedId ? '未启用' : !active ? '模型不可用' : blocked ? '额度暂停' : '已启用';
+ const statusKind = windowError || savedId && (!active || blocked) ? 'needs-key' : active ? 'ready' : 'disabled';
+ const settingChanged = !!windowError || selected!==savedId || model!==savedModel || (!!selected && maxAgeDays!==savedDays);
+ const disabled = busy || demo || !saved;
+ const canSave = !disabled && (settingChanged || edit.dirty) && (!settingChanged || !selected || (available && validChoice));
 
- useEffect(() => {
-  if (demo) return;
-  const controller = new AbortController();
-  api<{
-   budgetAmount: number;
-   budgetCurrency: 'CNY' | 'USD';
-   budgetPeriod: 'daily' | 'monthly';
-   spentAmount: number;
-   spentCurrency: 'CNY' | 'USD';
-   percent: number;
-   health: string;
-   exceeded: boolean;
-  }>('usage/budget', undefined, controller.signal).then(res => {
-   if (!controller.signal.aborted) {
-    const amount = res.budgetAmount || 0;
-    const currency = res.budgetCurrency || 'CNY';
-    const period = res.budgetPeriod || 'monthly';
-    setSavedBudget({ amount, currency, period });
-    setBudgetCurrency(currency);
-    setBudgetPeriod(period);
-    setBudgetAmountText(amount > 0 ? String(amount) : '');
-    setLiveSpend({
-     spent: res.spentAmount || 0,
-     currency: res.spentCurrency || currency,
-     percent: res.percent || 0,
-     health: res.health || 'idle',
-     exceeded: !!res.exceeded,
-    });
-   }
-  }).catch(() => {});
-  return () => controller.abort();
- }, [api, demo, saved]);
-
- if (demo) return null;
-
- const enabledProfiles = profiles.filter(profile => !profile.disabled);
- const chosen = profiles.find(profile => profile.id === selected);
- const savedProfile = profiles.find(profile => profile.id === saved);
- const activeRunning = !windowError && !!saved && !!savedProfile && !savedProfile.disabled && savedProfile.ready && !!savedProfile.model;
- const parsedBudget = budgetAmountText.trim() === '' ? 0 : Number(budgetAmountText.trim());
- const budgetDirty = parsedBudget !== savedBudget.amount || budgetCurrency !== savedBudget.currency || budgetPeriod !== savedBudget.period;
- const dirty = !!windowError || selected !== saved || (!!selected && maxAgeDays !== savedDays) || budgetDirty;
-
- async function save(event: FormEvent) {
+ async function save(event:FormEvent) {
   event.preventDefault();
-  if (!Number.isFinite(parsedBudget) || parsedBudget < 0 || parsedBudget > 1000000) {
-   setError('请填写 0 至 1000000 之间的费用额度，留空表示不限。');
-   return;
-  }
-  setBusy(true);
-  setError('');
-  setStatus('');
+  if (!canSave) return;
+  setBusy(true);setError('');setStatus('');
+  let applied=false;
   try {
-   await api('review-settings', { connectionId: selected, maxAgeDays });
-   if (budgetDirty) {
-    await api('usage/settings', { budgetAmount: parsedBudget, budgetCurrency, budgetPeriod });
-    setSavedBudget({ amount: parsedBudget, currency: budgetCurrency, period: budgetPeriod });
+   if (edit.dirty) {
+    await edit.save();
+    applied=true;
    }
-   if (onSavedChange) onSavedChange(selected, maxAgeDays);
-   else { setInternalSaved(selected); setInternalDays(maxAgeDays); setInternalWindowError(''); }
-   setStatus(selected ? '自动工作回顾与费用额度已保存。' : '自动工作回顾已关闭。');
+   if (settingChanged) {
+    const next = await api<ReviewSettings>('review-settings',{connectionId:selected,model,maxAgeDays});
+    onSaved(next);
+   }
+   setStatus(!settingChanged ? '工作回顾额度已保存。' : selected ? '工作回顾设置已保存。' : '自动工作回顾已关闭。');
+   budgetChanged?.();
+   close?.();
   } catch (err) {
-   setError(err instanceof Error ? err.message : String(err));
+   if (applied) budgetChanged?.();
+   setError((applied?'工作回顾额度已保存，模型设置未保存。':'') + (err instanceof Error ? err.message : String(err)));
   } finally {
    setBusy(false);
   }
  }
 
- const displayError = error || windowError || loadError || '';
- const unavailableHint = selected && chosen
-  ? chosen.disabled
-   ? '该供应商当前已停用，请先在上方启用或改选其他供应商。'
-   : (!chosen.ready || !chosen.model)
-    ? '请先在上方为该供应商补全默认模型 ID 和所需密钥。'
-    : ''
-  : '';
-
- const meterTone = liveSpend?.exceeded || liveSpend?.health === 'red'
-  ? 'red'
-  : liveSpend?.health === 'yellow'
-   ? 'yellow'
-   : 'green';
- const statusKind = windowError || liveSpend?.exceeded ? 'needs-key' : activeRunning ? 'ready' : 'disabled';
- const statusLabel = windowError ? '配置异常' : liveSpend?.exceeded ? '已达上限暂停' : activeRunning ? '后台运行中' : '未启用';
-
- return <form className="settings-box review-guard-panel" onSubmit={save}>
+ const displayError = error || windowError || loadError;
+ return <form className="settings-box review-guard-panel" aria-busy={busy} onSubmit={save}>
   <div className="review-guard-head">
-   <div className="review-guard-title">
-    <h2>自动回顾与额度</h2>
-   </div>
-   <span className="provider-status-pill" data-status={statusKind}>
-    <span className="provider-status-dot" aria-hidden="true"/>
-    <span>{statusLabel}</span>
-   </span>
+   <div className="review-guard-title"><h2>{close?'工作回顾设置':'工作回顾'}</h2></div>
+   <span className="provider-status-pill" data-status={statusKind}><span className="provider-status-dot" aria-hidden="true"/>{statusLabel}</span>
+   {close&&<button type="button" className="icon-button" aria-label="关闭工作回顾设置" disabled={busy} onClick={close}><X size={17}/></button>}
   </div>
-
   <div className="review-guard-grid">
    <div className="review-guard-col">
-    <div className="review-guard-col-head">
-     <Cpu size={14} aria-hidden="true"/>
-     <h3>自动回顾引擎</h3>
-    </div>
+    <div className="review-guard-col-head"><Cpu size={14} aria-hidden="true"/><h3>自动回顾模型</h3></div>
     <label className="review-guard-field">
-     <span>默认回顾供应商</span>
-     <select value={selected} disabled={busy || saved === undefined} onChange={event => { setSelected(event.target.value); setStatus(''); }}>
-      <option value="">关闭自动回顾（仅本地模式）</option>
+     <span>回顾供应商</span>
+     <select aria-label="回顾供应商" value={selected} disabled={disabled} onChange={e=>{setSelected(e.target.value);setModel(e.target.value===savedId?savedModel:'');setStatus('');}}>
+      <option value="">关闭自动回顾</option>
       {selected && !chosen && <option value={selected}>原供应商已删除</option>}
-      {selected && chosen?.disabled && <option value={selected}>{chosen.name}（已停用）</option>}
-      {enabledProfiles.map(profile => <option key={profile.id} value={profile.id}>
-       {profile.name} · {profile.model || '待设默认模型'}
+      {profiles.filter(p=>!p.disabled||p.id===selected).map(p=><option key={p.id} value={p.id}>
+       {p.name}{p.disabled?'（已停用）':!p.ready?'（待填密钥）':!p.model?'（未选模型）':''}
       </option>)}
      </select>
     </label>
+    {chosen && <label className="review-guard-field">
+     <span>回顾模型</span>
+     <select aria-label="回顾模型" value={model} disabled={disabled||!available} onChange={e=>{setModel(e.target.value);setStatus('');}}>
+      <option value="">跟随供应商默认{chosen.model && '（'+chosen.model+'）'}</option>
+      {!validChoice && <option value={model}>{model}（已移除）</option>}
+      {choices.map(m=><option key={m.id} value={m.id}>{m.id}</option>)}
+     </select>
+    </label>}
     <label className="review-guard-field">
      <span>自动提炼范围</span>
-     <select value={maxAgeDays} disabled={busy || saved === undefined || !selected} aria-label="自动提炼范围" onChange={event => { setMaxAgeDays(Number(event.target.value)); setStatus(''); }}>
+     <select value={maxAgeDays} disabled={disabled||!selected} aria-label="自动提炼范围" onChange={e=>{setMaxAgeDays(Number(e.target.value));setStatus('');}}>
       {reviewScopeOptions.map(option => <option key={option.days} value={option.days}>{option.label}</option>)}
      </select>
     </label>
-    <p className="review-guard-note">
-     静默 2 小时增量提炼{selected && maxAgeDays === 1 ? ' · 含昨晚跨日会话' : ''}
-    </p>
+    <p className="review-guard-note">静默 2 小时后增量提炼。{selected && maxAgeDays===1 && '含昨晚跨日会话。'}变更回顾模型不会修改供应商默认模型或 AI 记忆。</p>
    </div>
-
-   <div className="review-guard-col">
-    <div className="review-guard-col-head">
-     <ShieldCheck size={14} aria-hidden="true"/>
-     <h3>费用额度护栏</h3>
-     {savedBudget.amount > 0 && liveSpend && (
-      <span className={`review-guard-meter-val tone-${meterTone}`}>
-       {savedBudget.period === 'daily' ? '今日' : '本月'} {formatMoney(liveSpend.spent, liveSpend.currency)} / {formatMoney(savedBudget.amount, savedBudget.currency)}
-      </span>
-     )}
-    </div>
-
-    {savedBudget.amount > 0 && liveSpend && (
-     <div className="review-guard-meter" aria-hidden="true">
-      <span className={`review-guard-meter-fill tone-${meterTone}`} style={{ width: `${Math.min(100, liveSpend.percent)}%` }}/>
-     </div>
-    )}
-
-    <div className="review-guard-budget-controls" role="group" aria-label="费用额度上限">
-     <div className="segments review-guard-period" role="group" aria-label="费用额度周期">
-      <button type="button" aria-pressed={budgetPeriod === 'monthly'} disabled={busy} onClick={() => { setBudgetPeriod('monthly'); setStatus(''); }}>每月上限</button>
-      <button type="button" aria-pressed={budgetPeriod === 'daily'} disabled={busy} onClick={() => { setBudgetPeriod('daily'); setStatus(''); }}>每日上限</button>
-     </div>
-     <div className="budget-input-group">
-      <select value={budgetCurrency} disabled={busy} aria-label="费用额度币种" onChange={event => { setBudgetCurrency(event.target.value as 'CNY' | 'USD'); setStatus(''); }}>
-       <option value="CNY">¥ CNY</option>
-       <option value="USD">$ USD</option>
-      </select>
-      <input type="number" min="0" max="1000000" step="0.5" placeholder="留空不限" aria-label="费用额度金额" value={budgetAmountText} disabled={busy} onChange={event => { setBudgetAmountText(event.target.value); setStatus(''); }}/>
-     </div>
-    </div>
-
-    <div className="budget-presets" role="group" aria-label="常用额度预设">
-     {[
-      { label: '¥5', amount: 5, currency: 'CNY' as const },
-      { label: '¥10', amount: 10, currency: 'CNY' as const },
-      { label: '¥30', amount: 30, currency: 'CNY' as const },
-      { label: '$5', amount: 5, currency: 'USD' as const },
-      { label: '不限', amount: 0, currency: budgetCurrency },
-     ].map(preset => {
-      const active = preset.amount === 0
-       ? parsedBudget === 0
-       : parsedBudget === preset.amount && budgetCurrency === preset.currency;
-      return <button key={preset.label} type="button" className="budget-preset-btn" aria-pressed={active} disabled={busy} onClick={() => {
-       if (preset.amount === 0) setBudgetAmountText('');
-       else { setBudgetCurrency(preset.currency); setBudgetAmountText(String(preset.amount)); }
-       setStatus('');
-      }}>{preset.label}</button>;
-     })}
-    </div>
-   </div>
+   <div className="review-guard-col"><TaskBudgetFields edit={edit} busy={disabled} onChange={()=>setStatus('')}/></div>
   </div>
-
-  {unavailableHint && <p className="provider-hint">{unavailableHint}</p>}
+  {selected && (!available || !validChoice) && <p className="provider-hint">{!validChoice?'原回顾模型已不在供应商的已选模型中，请重新选择。':'请选用已启用的供应商并补全默认模型和所需密钥。'}</p>}
   {displayError && <p className="inline-error" role="alert">{displayError}</p>}
   {status && <p className="inline-note" role="status"><Check size={15}/>{status}</p>}
-
   <div className="review-guard-foot">
-   <span className="review-guard-trust"><Lock size={13} aria-hidden="true"/>密钥仅加密存于本机 · 超额自动暂停</span>
-   <button type="submit" className="button primary" disabled={busy || saved === undefined || !dirty || !!selected && (!chosen || chosen.disabled || !chosen.ready || !chosen.model)}>
-    {busy ? <EagleMark flying/> : <Save size={15}/>} {selected ? (saved ? '保存设置' : '启用自动回顾') : '保存设置'}
+   {manage?<button className="button text-button" type="button" disabled={busy} onClick={manage}>管理供应商<ChevronRight size={14}/></button>:
+   <span className="review-guard-trust"><Lock size={13} aria-hidden="true"/>密钥仅加密存于本机</span>}
+   <button type="submit" className="button primary" disabled={!canSave}>
+    {busy ? <EagleMark flying/> : <Save size={15}/>} {selected && !savedId ? '启用自动回顾' : '保存设置'}
    </button>
   </div>
  </form>;
 }
 
-function Catalog({ models, value, onSelect, label, disabled = false }: {
- models: Model[]; value: string; onSelect: (id: string) => void; label: string; disabled?: boolean;
-}) {
- const selected = models.find(item => item.id === value);
- const limits = [
-  selected?.context_window ? `上下文窗口 ${selected.context_window.toLocaleString()} token` : '',
-  selected?.max_output_tokens ? `最大输出 ${selected.max_output_tokens.toLocaleString()} token` : '',
- ].filter(Boolean);
- return <div className="model-options">
-  <select aria-label={label} value={selected?.id ?? ''} onChange={e => onSelect(e.target.value)} disabled={disabled}>
-   <option value="" disabled>选择目录中的模型</option>
-   {models.map(model => <option key={model.id} value={model.id}>
-    {model.display_name && model.display_name !== model.id ? `${model.display_name} · ` : ''}{model.id}
-    {model.owned_by && !model.id.startsWith(`${model.owned_by}/`) ? ` · ${model.owned_by}` : ''}
-   </option>)}
-  </select>
-  {limits.length > 0 && <small className="muted">{limits.join(' · ')}</small>}
- </div>;
-}
-
-function ModelCatalogList({ models, value, onSelect, disabled }: {
- models: Model[]; value: string; onSelect: (id: string) => void; disabled: boolean;
-}) {
- const [query, setQuery] = useState('');
- const filtered = useMemo(() => {
-  const q = query.trim().toLowerCase();
-  if (!q) return models;
-  return models.filter(item =>
-   item.id.toLowerCase().includes(q) ||
-   (item.display_name?.toLowerCase().includes(q) ?? false) ||
-   (item.owned_by?.toLowerCase().includes(q) ?? false),
-  );
- }, [models, query]);
-
- return <div className="provider-catalog-box">
-  <div className="provider-catalog-head">
-   <span>已读取 {models.length} 个模型</span>
-   {models.length > 6 && <div className="provider-inline-search">
-    <Search size={13} aria-hidden="true"/>
-    <input
-     value={query}
-     onChange={e => setQuery(e.target.value)}
-     placeholder="筛选模型 ID…"
-     aria-label="筛选已读取的模型"
-     disabled={disabled}
-    />
-    {query && <button type="button" className="provider-clear-btn" aria-label="清空模型筛选" onClick={() => setQuery('')}><X size={12}/></button>}
-   </div>}
-  </div>
-  <div className="provider-catalog-list" role="listbox" aria-label="供应商模型目录">
-   {filtered.length > 0 ? filtered.slice(0, 120).map(item => {
-    const active = item.id === value;
-    const limits = [
-     item.context_window ? `${Math.round(item.context_window / 1000)}K 上下文` : '',
-     item.max_output_tokens ? `${item.max_output_tokens.toLocaleString()} 输出` : '',
-    ].filter(Boolean);
-    return <button
-     key={item.id}
-     type="button"
-     role="option"
-     aria-selected={active}
-     disabled={disabled}
-     className="provider-catalog-item"
-     onClick={() => onSelect(item.id)}
-    >
-     <span className="provider-catalog-name">
-      <strong>{item.id}</strong>
-      {item.display_name && item.display_name !== item.id && <small>{item.display_name}</small>}
-     </span>
-     <span className="provider-catalog-meta">
-      {limits.length > 0 && <small>{limits.join(' · ')}</small>}
-      {active && <Check size={14} aria-hidden="true"/>}
-     </span>
-    </button>;
-   }) : <p className="provider-catalog-empty">没有匹配 “{query}” 的模型。</p>}
-  </div>
- </div>;
-}
-
 function ProviderDirectory({
  connections,
- discoveredCount,
  onChoose,
- onOpenImport,
+ onToggleImport,
+ importPanel,
+ discoveredCount = 0,
  onClose,
- showClose,
+ disabled,
  title = '添加供应商',
 }: {
  connections: Connections;
- discoveredCount: number;
  onChoose: (profile: Profile, apiKey?: string) => void;
- onOpenImport?: () => void;
+ onToggleImport?: () => void;
+ importPanel?: ReactNode;
+ discoveredCount?: number;
  onClose?: () => void;
- showClose: boolean;
+ disabled?: boolean;
  title?: string;
 }) {
  const [query, setQuery] = useState('');
- const [category, setCategory] = useState<'all' | 'local' | 'direct' | 'relay'>('all');
+ const [pasted, setPasted] = useState<QuickInputAction | null>(null);
  const inputRef = useRef<HTMLInputElement>(null);
  const groups = useMemo(() => buildDirectoryGroups(connections), [connections]);
- const quickAction = useMemo(() => analyzeQuickInput(query, connections), [query, connections]);
+ const quickAction = pasted ?? analyzeQuickInput(query, connections);
+ const search = query.trim().toLowerCase();
+ const words = search.split(/\s+/);
+ const filteredGroups = !search || quickAction ? groups : groups
+  .map(group => ({
+   ...group,
+   choices: group.choices.filter(choice => words.every(word => `${group.name} ${choice.keywords}`.toLowerCase().includes(word))),
+  }))
+  .filter(group => group.choices.length > 0);
+ const compatible = connections.presets.find(preset => preset.id === 'compatible');
+ const keyForTemplate = quickAction?.kind === 'key' ? quickAction.apiKey : undefined;
 
- const filteredGroups = useMemo(() => {
-  const scoped = category === 'all' ? groups : groups.filter(group => group.id === category);
-  const q = query.trim().toLowerCase();
-  if (!q || quickAction) return scoped;
-  return scoped
-   .map(group => ({
-    ...group,
-    choices: group.choices.filter(choice => choice.keywords.toLowerCase().includes(q)),
-   }))
-   .filter(group => group.choices.length > 0);
- }, [groups, category, query, quickAction]);
+ function addCustom() {
+  if (!compatible) return;
+  if (quickAction?.kind === 'url') {
+   const { profile, apiKey } = quickAction;
+   if (profile.preset === 'gateway') {
+    onChoose(profile, apiKey);
+   } else {
+    onChoose({ ...profile, preset: 'compatible', icon: resolveIcon(profile), apiProtocol: resolveProtocol(profile) }, apiKey);
+   }
+   return;
+  }
+  onChoose(emptyProfile({ ...compatible, name: '' }), keyForTemplate);
+ }
 
- const customChoice = useMemo(() => {
-  const compatible = connections.presets.find(p => p.id === 'compatible');
-  return compatible ? emptyProfile({ ...compatible, name: '自定义中转站' }) : null;
- }, [connections.presets]);
+ function clearSearch() {
+  setQuery('');
+  setPasted(null);
+ }
 
  return <section className="provider-directory" aria-label={title}>
   <div className="provider-directory-bar">
-   <h3>{title}</h3>
+   <h2>{title}</h2>
    <div className="provider-directory-tools">
     <div className="provider-quick-input">
-     <Search size={14} aria-hidden="true"/>
+     <Search size={15} aria-hidden="true"/>
      <input
       ref={inputRef}
+      type={quickAction?.apiKey && !pasted ? 'password' : 'text'}
       value={query}
-      onChange={e => setQuery(e.target.value)}
-      placeholder="查找供应商，或粘贴地址 / 密钥…"
+      autoComplete="off"
+      spellCheck={false}
+      disabled={disabled || !!importPanel}
+      onChange={e => { setPasted(null); setQuery(e.target.value); }}
+      onPaste={e => {
+       const action = analyzeQuickInput(e.clipboardData.getData('text'), connections);
+       if (!action) return;
+       e.preventDefault();
+       setQuery('');
+       setPasted(action);
+      }}
+      onKeyDown={e => {
+       if (e.nativeEvent.isComposing) return;
+       if (e.key === 'Escape') clearSearch();
+       if (e.key === 'Enter' && quickAction) onChoose(quickAction.profile, quickAction.apiKey);
+      }}
+      placeholder="查找供应商，或粘贴地址、密钥"
       aria-label="查找供应商，或粘贴 API 地址或密钥"
      />
-     {query && <button type="button" className="provider-clear-btn" aria-label="清空搜索" onClick={() => setQuery('')}><X size={13}/></button>}
+     {(query || pasted) && <button type="button" className="provider-clear-btn" disabled={disabled} aria-label="清空搜索" onClick={() => {
+      clearSearch();
+      inputRef.current?.focus();
+     }}><X size={14}/></button>}
     </div>
-    {customChoice && <button type="button" className="button secondary provider-tool-btn" onClick={() => onChoose(customChoice, quickAction?.apiKey)}>
-     <CirclePlus size={14}/>自定义供应商
+    {compatible && <button type="button" className="button text-button provider-directory-custom" disabled={disabled} onClick={addCustom}>
+     <Plus size={14}/>自定义供应商
     </button>}
-    {onOpenImport && discoveredCount > 0 && <button type="button" className="button text-button" onClick={onOpenImport}>
-     导入（{discoveredCount}）…
+    {onToggleImport && <button type="button" className="button text-button" disabled={disabled} aria-expanded={!!importPanel} onClick={onToggleImport}>
+     {importPanel ? '返回目录' : discoveredCount > 0 ? `导入（${discoveredCount}）` : '导入…'}
     </button>}
-    {showClose && onClose && <button type="button" className="button text-button" onClick={onClose}>关闭</button>}
+    {onClose && <button type="button" className="button text-button" disabled={disabled} onClick={onClose}>关闭</button>}
    </div>
   </div>
 
-  {quickAction && <div className="provider-quick-banner">
-   <Sparkles size={15} aria-hidden="true"/>
-   <div>
-    <strong>{quickAction.label}</strong>
-    <small>{quickAction.detail}</small>
-   </div>
-   <button type="button" className="button primary" onClick={() => onChoose(quickAction.profile, quickAction.apiKey)}>
-    立即配置
-   </button>
-  </div>}
-
-  <div className="provider-directory-tabs" role="group" aria-label="按生态分类筛选">
-   {([
-    { id: 'all', label: `全部 (${groups.reduce((s, g) => s + g.choices.length, 0)})` },
-    { id: 'local', label: '本机免费' },
-    { id: 'direct', label: '官方厂商' },
-    { id: 'relay', label: '聚合与中转' },
-   ] as const).map(tab => (
-    <button
-     key={tab.id}
-     type="button"
-     className={`provider-cat-tab is-${tab.id}`}
-     aria-pressed={category === tab.id}
-     onClick={() => setCategory(tab.id)}
-    >{tab.label}</button>
-   ))}
-  </div>
-
-  {filteredGroups.length > 0 ? <div className="provider-directory-groups">
-   {filteredGroups.map(group => <div key={group.id} className="provider-dir-group">
-    <div className="provider-dir-group-head">
-     <h4>{group.name}</h4>
-     <span>{group.choices.length}</span>
+  {importPanel || <>
+   {quickAction && <div className="provider-quick-banner" role="status">
+    <Sparkles size={16} aria-hidden="true"/>
+    <div>
+     <strong>{quickAction.label}</strong>
+     <small>{quickAction.detail}{quickAction.kind === 'url' && quickAction.apiKey ? ' · 已提取 API 密钥' : ''}</small>
     </div>
-    <div className="provider-dir-grid">
-     {group.choices.map(choice => {
-      const configured = matchesConfiguredChoice(choice.profile, connections.profiles);
-      return <button
-       key={choice.key}
-       type="button"
-       className="provider-dir-tile"
-       onClick={() => onChoose(choice.profile, quickAction?.apiKey)}
-      >
-       <ConnectionIcon id={resolveIcon(choice.profile)} size={18}/>
-       <span className="provider-dir-name">{choice.profile.name}</span>
-       {configured && <span className="provider-configured-dot" title="已接入" aria-label="已配置"/>}
-      </button>;
-     })}
-    </div>
-   </div>)}
-  </div> : <p className="provider-empty-inline">没有匹配的供应商，可直接点击「自定义供应商」接入任意兼容接口。</p>}
+    <button type="button" className="button primary" disabled={disabled} onClick={() => onChoose(quickAction.profile, quickAction.apiKey)}>
+     立即配置
+    </button>
+   </div>}
+
+   {filteredGroups.length > 0 ? <div className="provider-directory-groups">
+    {filteredGroups.map(group => <section key={group.id} className="provider-dir-group" aria-labelledby={`provider-dir-${group.id}`}>
+     <div className="provider-dir-group-head">
+      <h3 id={`provider-dir-${group.id}`}>{group.name}</h3>
+      <span>{group.hint}</span>
+     </div>
+     <div className="provider-dir-grid">
+      {group.choices.map(choice => {
+       const configured = matchesConfiguredChoice(choice.profile, connections.profiles);
+       return <button key={choice.key} type="button" className="provider-dir-tile" disabled={disabled}
+        title={choice.profile.subscription ? `通过 Magpie 使用 ${choice.profile.name} 订阅` : choice.profile.baseUrl || choice.profile.name}
+        onClick={() => onChoose(choice.profile, choice.profile.subscription ? undefined : keyForTemplate)}>
+        <ConnectionIcon id={resolveIcon(choice.profile)} size={20}/>
+        <span className="provider-dir-name">{choice.profile.name}</span>
+        {configured && <span className="provider-configured-dot" title="已添加" aria-label="已添加"/>}
+       </button>;
+      })}
+     </div>
+    </section>)}
+   </div> : <p className="provider-empty-inline" role="status">没有匹配的供应商。可尝试其他关键词，或添加自定义供应商。</p>}
+  </>}
  </section>;
 }
 
@@ -724,6 +599,7 @@ export function ModelSettings({
  onChange,
  demo,
  reviewConnectionId = '',
+ budget,
  children,
 }: {
  connections: Connections;
@@ -731,18 +607,19 @@ export function ModelSettings({
  onChange: () => Promise<void>;
  demo: boolean;
  reviewConnectionId?: string;
+ budget?: UsageBudgets;
  children?: ReactNode;
 }) {
  const [draft, setDraft] = useState<Profile>();
  const [switchingTemplate, setSwitchingTemplate] = useState(false);
- const [showDirectory, setShowDirectory] = useState(false);
+ const [showDirectory, setShowDirectory] = useState(true);
  const [showImport, setShowImport] = useState(false);
- const [showDisabled, setShowDisabled] = useState(false);
  const [rosterQuery, setRosterQuery] = useState('');
  const [key, setKey] = useState('');
  const [showKey, setShowKey] = useState(false);
  const [clearKey, setClearKey] = useState(false);
  const [models, setModels] = useState<Model[]>([]);
+ const [tests, setTests] = useState<Partial<Record<APIProtocol, EndpointTest>>>({});
  const [pending, setPending] = useState<'' | 'save' | 'models' | 'test' | 'remove' | 'import' | 'toggle'>('');
  const [togglingId, setTogglingId] = useState('');
  const [error, setError] = useState('');
@@ -775,8 +652,8 @@ export function ModelSettings({
 
  function openEditor(profile: Profile, initialKey = '') {
   setDraft(profile);
+  setTests({});
   setSwitchingTemplate(false);
-  setShowDirectory(false);
   setShowImport(false);
   setKey(initialKey);
   setShowKey(false);
@@ -808,7 +685,6 @@ export function ModelSettings({
    await api<Profile>('connections', { ...profile, disabled: nextDisabled });
    await onChange();
    setStatus(nextDisabled ? `已停用 ${profile.name}` : `已启用 ${profile.name}`);
-   if (nextDisabled) setShowDisabled(true);
   } catch (err) {
    setError(err instanceof Error ? err.message : String(err));
   } finally {
@@ -873,17 +749,39 @@ export function ModelSettings({
   }
  }
 
- async function check(test: boolean) {
-  if (!draft) return;
-  const checksModel = test && !!draft.model.trim();
-  setPending(test ? 'test' : 'models');
+ async function testEndpoint(protocol: APIProtocol, address: string) {
+  if (!draft || pending || demo || clearKey || !draft.model.trim() || !address.trim()) return;
+  const endpoint = withEndpoint(draft, protocol, address, true);
+  setPending('test');
+  setTests(previous => ({ ...previous, [protocol]: { kind: 'pending' } }));
+  clearFeedback();
+  const started = performance.now();
+  try {
+   await api('models', { ...endpoint, otherEndpoints: undefined, selectedModels: undefined, apiKey: key, test: true });
+   const ms = Math.round(performance.now() - started);
+   setTests(previous => ({ ...previous, [protocol]: { kind: 'success', ms } }));
+  } catch (err) {
+   const message = err instanceof Error ? err.message : String(err);
+   setTests(previous => ({ ...previous, [protocol]: { kind: 'error', message } }));
+  } finally {
+   setPending('');
+  }
+ }
+
+ async function readModels() {
+  if (!draft || pending || demo || clearKey) return;
+  setPending('models');
   clearFeedback();
   try {
-   const next = await api<Model[]>('models', { ...draft, apiKey: key, test });
-   if (checksModel) {
-    setStatus(`连通测试通过 · ${draft.model.trim()}`);
+   const next = await api<Model[]>('models', { ...draft, otherEndpoints: undefined, selectedModels: undefined, apiKey: key });
+   setModels(next);
+   const current = selectedModels(draft);
+   const byId = new Map(next.map(item => [item.id, item]));
+   const selected = !current.length && next.length === 1 ? next : current.map(item => byId.get(item.id) ?? item);
+   setDraft({ ...draft, catalogSize: next.length, selectedModels: selected, model: draft.model || selected[0]?.id || '' });
+   if (draft.subscription && !next.length) {
+    setStatus(`未找到 ${serviceDisplayName(draft, connections)} 的模型，请在 Magpie 中登录并启用该订阅后重新读取。`);
    } else {
-    setModels(next);
     setStatus(next.length ? `模型目录可访问，已读取 ${next.length} 个模型` : '模型目录可访问。可手动填写模型 ID 后测试连接。');
    }
   } catch (err) {
@@ -911,28 +809,27 @@ export function ModelSettings({
  }
 
  const discoveredItems = discovery.kind === 'ready' ? discovery.items : [];
- const activeProfiles = useMemo(() => savedProfiles.filter(profile => !profile.disabled), [savedProfiles]);
- const disabledProfiles = useMemo(() => savedProfiles.filter(profile => profile.disabled), [savedProfiles]);
-
  const matchesRoster = (profile: Profile) => {
   const q = rosterQuery.trim().toLowerCase();
   if (!q) return true;
-  return profile.name.toLowerCase().includes(q) ||
-   profile.baseUrl.toLowerCase().includes(q) ||
-   profile.model.toLowerCase().includes(q) ||
-   protocolLabels[resolveProtocol(profile)].toLowerCase().includes(q);
+  const addresses = endpointAddresses(profile);
+  return profile.name.toLowerCase().includes(q) || selectedModels(profile).some(item => item.id.toLowerCase().includes(q)) ||
+   endpointProtocols.some(option => addresses[option] &&
+    (addresses[option].toLowerCase().includes(q) || protocolLabels[option].toLowerCase().includes(q)));
  };
 
- const visibleActive = useMemo(() => activeProfiles.filter(matchesRoster), [activeProfiles, rosterQuery]);
- const visibleDisabled = useMemo(() => disabledProfiles.filter(matchesRoster), [disabledProfiles, rosterQuery]);
- const readyCount = activeProfiles.filter(profile => providerStatus(profile).kind === 'ready').length;
+ const visibleProfiles = savedProfiles.filter(matchesRoster);
 
  // Detail / Editor view
  if (draft) {
   const gateway = draft.preset === 'gateway';
   const serviceName = serviceDisplayName(draft, connections);
   const protocol = resolveProtocol(draft);
-  const protocolOptions: APIProtocol[] = gateway ? ['chat', 'responses'] : ['chat', 'responses', 'anthropic', 'gemini'];
+  const addresses = endpointAddresses(draft);
+  const saved = savedProfiles.find(profile => profile.id === draft.id);
+  const savedAddresses = saved && endpointAddresses(saved);
+  const needsNewKey = draft.hasKey && !key && !clearKey && endpointProtocols.some(option =>
+   addresses[option] && addresses[option] !== savedAddresses?.[option]);
   const currentStatus = draft.id ? providerStatus(draft) : null;
 
   return <section className="provider-shell" aria-label={draft.id ? `配置 ${draft.name}` : '新建供应商'}>
@@ -958,22 +855,24 @@ export function ModelSettings({
    {switchingTemplate ? <div className="settings-box provider-editor-card">
     <ProviderDirectory
      connections={connections}
-     discoveredCount={0}
-     showClose
      title="更换服务模板"
      onClose={() => setSwitchingTemplate(false)}
      onChoose={(next, pastedKey) => {
+      const sameConnection = draft.preset === next.preset && draft.baseUrl === next.baseUrl && draft.subscription === next.subscription && protocol === resolveProtocol(next);
       setDraft({
        ...next,
        id: draft.id,
        disabled: draft.disabled,
+       hasKey: sameConnection ? draft.hasKey : undefined,
        reasoningEffort: draft.reasoningEffort,
        inputBudget: draft.inputBudget,
        outputBudget: draft.outputBudget,
       });
-      if (pastedKey) setKey(pastedKey);
+      setKey(pastedKey ?? (sameConnection ? key : ''));
+      if (!sameConnection || pastedKey) setClearKey(false);
       setSwitchingTemplate(false);
       setModels([]);
+      setTests({});
       clearFeedback();
      }}
     />
@@ -1000,99 +899,140 @@ export function ModelSettings({
 
      <div className="provider-form-section">
       <h3>基础连接</h3>
+      {draft.subscription && <p className="provider-subscription-note">在 Magpie 中登录 {serviceName} 并启用模型，再点击「读取模型」。如果本机网关开启了鉴权，请填写网关密钥。</p>}
+      {draft.preset === 'vertexai' && <p className="provider-subscription-note">使用 Vertex AI 快速模式的 API 密钥，并填写已开通的 Gemini 模型 ID。</p>}
       <div className="connection-fields">
        <label>供应商名称
-        <input autoFocus required maxLength={60} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })}/>
+        <input autoFocus required maxLength={60} placeholder="输入供应商名称" value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })}/>
        </label>
-       <label>API 地址
-        <input
-         type="url"
-         required
-         maxLength={500}
-         placeholder={gateway ? 'http://127.0.0.1:3425/v1' : 'https://api.example.com/v1'}
-         value={draft.baseUrl}
-         onChange={e => { setDraft({ ...draft, baseUrl: e.target.value, ready: false }); setModels([]); clearFeedback(); }}
-        />
-       </label>
-      </div>
-
-      <div className="provider-field-block">
-       <span className="provider-field-label">API 协议</span>
-       <div className="provider-protocol-bar" role="group" aria-label="API 协议">
-        {protocolOptions.map(option => <button
-         key={option}
-         type="button"
-         aria-pressed={protocol === option}
-         onClick={() => {
-          setDraft(gateway
-           ? { ...draft, gatewayApi: option === 'responses' ? 'responses' : 'chat', ready: false }
-           : { ...draft, apiProtocol: option, ready: false });
-          setModels([]);
-          clearFeedback();
-         }}
-        >{protocolLabels[option]}</button>)}
+       <div className="provider-field-block">
+        <div className="provider-field-label-row">
+         <label htmlFor="provider-api-key">{gateway ? '网关密钥（可选）' : 'API 密钥'}</label>
+         {draft.hasKey && !clearKey && !needsNewKey && <span className="provider-key-badge">已加密保存在本机</span>}
+        </div>
+        <div className="provider-secret-field">
+         <input
+          id="provider-api-key"
+          type={showKey ? 'text' : 'password'}
+          autoComplete="off"
+          maxLength={4096}
+          placeholder={needsNewKey ? '新增或更改端点后，请重新填写密钥' : draft.hasKey ? '已保存，留空将沿用现有密钥' : gateway ? '本机网关未开启鉴权时可留空' : '输入供应商提供的 API 密钥'}
+          value={key}
+          disabled={clearKey}
+          onChange={e => { setKey(e.target.value); setDraft({ ...draft, catalogSize: undefined }); setModels([]); setTests({}); clearFeedback(); }}
+         />
+         <button type="button" className="icon-button" aria-label={showKey ? '隐藏密钥' : '显示密钥'} onClick={() => setShowKey(v => !v)}>
+          {showKey ? <EyeOff size={15}/> : <Eye size={15}/>}
+         </button>
+        </div>
+        {draft.id && draft.hasKey && <label className="connection-clear-key">
+         <input type="checkbox" checked={clearKey} onChange={e => { setClearKey(e.target.checked); setDraft({ ...draft, catalogSize: undefined }); setModels([]); setTests({}); clearFeedback(); }}/>
+         保存时清除已存密钥
+        </label>}
        </div>
       </div>
-
-      <div className="provider-field-block">
-       <div className="provider-field-label-row">
-        <label htmlFor="provider-api-key">{gateway ? 'API 密钥（可选）' : 'API 密钥'}</label>
-        {draft.hasKey && !clearKey && <span className="provider-key-badge">已加密保存在本机</span>}
-       </div>
-       <div className="provider-secret-field">
-        <input
-         id="provider-api-key"
-         type={showKey ? 'text' : 'password'}
-         autoComplete="off"
-         maxLength={4096}
-         placeholder={draft.hasKey ? '已保存，留空将沿用现有密钥' : gateway ? '本机网关未开启鉴权时可留空' : '输入供应商提供的 API 密钥'}
-         value={key}
-         disabled={clearKey}
-         onChange={e => { setKey(e.target.value); setModels([]); clearFeedback(); }}
-        />
-        <button type="button" className="icon-button" aria-label={showKey ? '隐藏密钥' : '显示密钥'} onClick={() => setShowKey(v => !v)}>
-         {showKey ? <EyeOff size={15}/> : <Eye size={15}/>}
-        </button>
-       </div>
-       {draft.id && draft.hasKey && <label className="connection-clear-key">
-        <input type="checkbox" checked={clearKey} onChange={e => { setClearKey(e.target.checked); setModels([]); clearFeedback(); }}/>
-        保存时清除已存密钥
-       </label>}
-      </div>
+      <ProviderIconPicker profile={draft} connections={connections} onChange={iconOverride => setDraft({ ...draft, iconOverride })}/>
      </div>
 
      <div className="provider-form-section">
-      <h3>默认模型与连通性</h3>
-      <div className="provider-model-row">
-       <label>默认模型 ID
-        <input
-         value={draft.model}
-         maxLength={240}
-         placeholder="例如 deepseek-chat、gpt-4.1 或点击右侧读取"
-         autoComplete="off"
-         onChange={e => { setDraft({ ...draft, model: e.target.value }); clearFeedback(); }}
-        />
-       </label>
-       <button type="button" className="button secondary" disabled={demo || clearKey} onClick={() => void check(false)}>
-        {pending === 'models' ? <EagleMark flying/> : <ArrowDown size={15}/>} {pending === 'models' ? '读取中…' : '读取模型'}
-       </button>
-       <button type="button" className="button secondary" disabled={demo || clearKey} onClick={() => void check(true)}>
-        {pending === 'test' ? <EagleMark flying/> : <Plug size={15}/>} {pending === 'test' ? '测试中…' : '测试连接'}
-       </button>
+      <h3>API 端点</h3>
+      <div className="provider-endpoints" role="group" aria-label="API 端点">
+       <div className="provider-endpoint-head" aria-hidden="true">
+        <span>默认</span><span>协议与请求路径</span><span>API 基础地址</span><span>连通性</span>
+       </div>
+       {endpointProtocols.map(option => {
+        const active = option === protocol;
+        const address = addresses[option] ?? '';
+        const label = protocolLabels[option];
+        const result = tests[option];
+        const path = endpointPaths[option].replace('{model}', draft.model.trim().replace(/^models\//, '') || '{model}');
+        return <div className="provider-endpoint-row" key={option} data-active={active}>
+         <input type="radio" name="default-endpoint" aria-label={`默认端点：${label}`} checked={active} disabled={!active && !address.trim()}
+          onChange={() => {
+           setDraft(withEndpoint(draft, option, address, true));
+           setModels([]);
+           clearFeedback();
+          }}/>
+         <label className="provider-endpoint-label" htmlFor={`endpoint-${option}`}>
+          <span>{label}</span>
+          <code title={path}>{path}</code>
+         </label>
+         <div className="provider-endpoint-address">
+          <input
+           id={`endpoint-${option}`}
+           aria-label={`${label} 地址`}
+           type="url"
+           autoComplete="off"
+           spellCheck={false}
+           required={active}
+           maxLength={500}
+           placeholder={active ? (gateway ? 'http://127.0.0.1:3425/v1' : 'https://api.example.com/v1') : '可选，留空停用'}
+           value={address}
+           onChange={e => {
+            setDraft(withEndpoint(draft, option, e.target.value));
+            if (active) setModels([]);
+            setTests(previous => ({ ...previous, [option]: undefined }));
+            clearFeedback();
+           }}
+           onBlur={() => {
+            if (!active || draft.id || draft.name.trim() || !URL.canParse(address)) return;
+            const url = new URL(address);
+            if (url.host) setDraft({ ...draft, name: gateway ? `本机网关 · ${url.host}` : url.host });
+           }}
+          />
+          {!active && !address && draft.baseUrl.trim() && <button type="button" className="button text-button" aria-label={`${label} 复用默认地址`}
+           onClick={() => { setDraft(withEndpoint(draft, option, draft.baseUrl)); clearFeedback(); }}>复用地址</button>}
+         </div>
+         <button type="button" className="button secondary provider-endpoint-test" aria-label={`测试 ${label}`}
+          disabled={demo || clearKey || !address.trim() || !draft.model.trim()}
+          onClick={() => void testEndpoint(option, address)}>
+          {result?.kind === 'pending' ? <EagleMark flying/> : <Plug size={14}/>}
+          {result?.kind === 'pending' ? '测试中' : '测试'}
+         </button>
+         {result && result.kind !== 'pending' && <span className={`provider-test-result is-${result.kind}`} role="status">
+          {result.kind === 'success' ? `测试通过 · ${result.ms} ms` : result.message}
+         </span>}
+        </div>;
+       })}
       </div>
+      <p className="provider-hint">
+       {draft.model ? '测试使用默认模型，可能产生费用。' : '选择或添加模型后即可测试。'}
+       {gateway ? '本机 HTTP 回环地址支持免密钥连接。' : draft.preset === 'compatible' ? '支持 HTTPS 和本机 HTTP 地址，如 http://127.0.0.1:8788/v1。' : ''}
+      </p>
+     </div>
 
-      {models.length > 0 && <ModelCatalogList
-       models={models}
+     <div className="provider-form-section provider-model-section">
+      <h3>模型</h3>
+      <ModelCatalog
+       catalog={models}
+       selected={selectedModels(draft)}
        value={draft.model}
        disabled={!!pending}
-       onSelect={model => { setDraft({ ...draft, model }); clearFeedback(); }}
-      />}
+       editor={{
+        canRead: !demo && !clearKey && !!draft.baseUrl.trim(),
+        loading: pending === 'models',
+        onRead: () => void readModels(),
+        budget: budget ? <div className="model-spend">
+         <strong>工作回顾　{budgetSummary(budget.review)}</strong>
+         <strong>AI 记忆　{budgetSummary(budget.observer)}</strong>
+         <p className="provider-hint">两项额度分别计算。可在供应商列表下方或用量页面调整。</p>
+        </div> : <p className="provider-hint">暂未读取到费用额度。</p>,
+       }}
+       onChange={(selectedModels, model) => {
+        if (model !== draft.model) setTests({});
+        setDraft({ ...draft, selectedModels, model });
+        clearFeedback();
+       }}
+      />
+     </div>
 
+     <details className="provider-form-section provider-advanced">
+      <summary>计费方式与思考等级</summary>
       <div className="provider-field-block">
        <span className="provider-field-label">计费与接入模式</span>
        <div className="provider-protocol-bar" role="group" aria-label="计费与接入模式">
         {billingModeOptions.map(option => {
-         const activeMode: BillingMode = draft.billingMode || (draft.preset === 'gateway' && /:(11434|1234)\b/.test(draft.baseUrl) ? 'free' : 'payg');
+         const activeMode = billingBadgeInfo(draft).kind;
          return <button
           key={option.id}
           type="button"
@@ -1118,7 +1058,7 @@ export function ModelSettings({
         </label>
        </div>}
        <p className="provider-hint">
-        {billingModeOptions.find(opt => opt.id === (draft.billingMode || 'payg'))?.hint}
+        {billingModeOptions.find(opt => opt.id === billingBadgeInfo(draft).kind)?.hint}
        </p>
       </div>
 
@@ -1129,7 +1069,7 @@ export function ModelSettings({
          key={option.id || 'default'}
          type="button"
          aria-pressed={(draft.reasoningEffort ?? '') === option.id}
-         onClick={() => { setDraft({ ...draft, reasoningEffort: option.id }); clearFeedback(); }}
+         onClick={() => { setDraft({ ...draft, reasoningEffort: option.id }); setTests({}); clearFeedback(); }}
         >{option.label}</button>)}
        </div>
        <p className="provider-hint">
@@ -1137,21 +1077,6 @@ export function ModelSettings({
        </p>
       </div>
 
-      <p className="provider-hint">
-       {draft.model.trim() ? '点击「测试连接」会向该模型发送一条极短的探测消息。' : '未填写模型 ID 时，「测试连接」将验证模型目录连通性。'}
-       API 密钥仅加密保存在本机，重启后自动恢复。
-      </p>
-     </div>
-
-     <details className="connection-advanced">
-      <summary>外观图标</summary>
-      <fieldset className="connection-icon-picker">
-       <legend>品牌图标</legend>
-       <div>{connectionIcons.map(icon => <label key={icon.id} title={icon.name}>
-        <input type="radio" name="connection-icon" aria-label={icon.name} checked={resolveIcon(draft) === icon.id} onChange={() => setDraft({ ...draft, icon: icon.id })}/>
-        <ConnectionIcon id={icon.id} size={17}/>
-       </label>)}</div>
-      </fieldset>
      </details>
     </fieldset>
 
@@ -1173,233 +1098,131 @@ export function ModelSettings({
   </section>;
  }
 
- // Master Roster View (Magpie-inspired)
  const directoryOpen = showDirectory || savedProfiles.length === 0;
-
- return <section className="provider-shell" aria-labelledby="providers-heading">
-  <header className="provider-section-head">
-   <div>
-    <h1 id="providers-heading">供应商</h1>
-    <p>管理本机网关与模型接口。</p>
-   </div>
-   <div className="provider-section-stats">
-    {savedProfiles.length > 0 && <span className="provider-summary-pill">
-     {readyCount} 个就绪{disabledProfiles.length > 0 ? ` · ${disabledProfiles.length} 个已停用` : ''}
-    </span>}
-    {!demo && discovery.kind === 'ready' && discoveredItems.length > 0 && <button
-     type="button"
-     className="button secondary"
-     aria-expanded={showImport}
-     onClick={() => { setShowImport(v => !v); if (!showImport) setShowDirectory(false); }}
-    >
-     <Download size={14}/>导入本机配置 ({discoveredItems.length})
-    </button>}
-    {!demo && discovery.kind === 'ready' && discoveredItems.length === 0 && <button
-     type="button"
-     className="button secondary"
-     disabled={!!pending}
-     onClick={refreshDiscovery}
-    >
-     <RefreshCw size={14}/>扫描本机
-    </button>}
-    <button
-     type="button"
-     className="button primary"
-     disabled={!!pending || !connections.presets.length}
-     onClick={() => { setShowDirectory(v => !v); setShowImport(false); clearFeedback(); }}
-    >
-     <CirclePlus size={15}/>{directoryOpen && savedProfiles.length > 0 ? '收起目录' : '添加供应商'}
-    </button>
-   </div>
-  </header>
-
-  {demo && <p className="inline-note">演示工作区可预览供应商配置；在正式工作区可保存加密密钥并实际调用模型。</p>}
-
-  {!demo && discovery.kind === 'ready' && discoveredItems.length > 0 && !showImport && (
-   <div className="provider-discovery-callout" role="region" aria-label="本机发现的模型配置">
-    <div className="provider-discovery-copy">
-     <span className="provider-discovery-icon" aria-hidden="true"><Sparkles size={15}/></span>
-     <div>
-      <strong>发现 {discoveredItems.length} 项本机配置</strong>
-      <p>{[...new Set(discoveredItems.map(item => discoverySourceNames[item.source] ?? item.source))].join(' · ')}</p>
-     </div>
-    </div>
-    <div className="provider-discovery-actions">
-     <button type="button" className="button primary" disabled={!!pending} onClick={() => { setShowImport(true); setShowDirectory(false); }}>
-      查看并导入
-     </button>
-     {discoveredItems.length > 1 && <button type="button" className="button secondary" disabled={!!pending} onClick={() => void importAllDiscovered(discoveredItems)}>
-      {pending === 'import' ? '正在导入…' : '一键全部导入'}
-     </button>}
-    </div>
-   </div>
-  )}
-  {!demo && discovery.kind === 'error' && <p className="inline-error provider-feedback" role="alert">
-   本机配置扫描失败
-   <button type="button" className="button text-button" onClick={refreshDiscovery}>重试</button>
-  </p>}
-
+ return <section className="provider-shell provider-overview" aria-labelledby="providers-heading">
+  <h1 id="providers-heading" className="visually-hidden">供应商</h1>
   {error && <p className="inline-error provider-feedback" role="alert">{error}</p>}
   {status && <p className="inline-note provider-feedback" role="status"><Check size={15}/>{status}</p>}
 
-  {!demo && showImport && <section className="provider-import-panel" aria-labelledby="provider-import-title">
-   <div className="provider-import-head">
-    <div>
-     <h3 id="provider-import-title">从本机工具导入</h3>
-     <p>自动读取 Magpie、CC Switch 与 Claude Code 中可用的 API 配置，导入后独立加密保存。</p>
-    </div>
-    <div className="provider-import-actions">
-     {discoveredItems.length > 1 && <button type="button" className="button primary" disabled={!!pending} onClick={() => void importAllDiscovered(discoveredItems)}>
-      {pending === 'import' ? '正在导入…' : `全部导入（${discoveredItems.length}）`}
-     </button>}
-     <button type="button" className="button secondary" disabled={!!pending || discovery.kind === 'loading'} onClick={refreshDiscovery}>
-      <RefreshCw size={14}/>重新扫描
-     </button>
-     <button type="button" className="button text-button" onClick={() => setShowImport(false)}>关闭</button>
-    </div>
-   </div>
-   {discovery.kind === 'ready' && discoveredItems.length > 0 ? <ul className="provider-import-list">
-    {discoveredItems.map(({ id, source, profile }) => <li key={id}>
-     <ConnectionIcon id={resolveIcon(profile)} size={18}/>
-     <div className="provider-import-copy">
-      <div className="provider-row-title">
-       <strong>{profile.name}</strong>
-       <span className="provider-tag">{discoverySourceNames[source] ?? source}</span>
-      </div>
-      <small>{displayEndpoint(profile.baseUrl)}{profile.model ? ` · ${profile.model}` : ''} · {protocolLabels[resolveProtocol(profile)]}</small>
-     </div>
-     <button type="button" className="button secondary" disabled={!!pending} aria-label={`导入 ${profile.name}`} onClick={() => void importConnection(id)}>
-      导入
-     </button>
-    </li>)}
-   </ul> : <p className="provider-empty-inline">当前没有未导入的本机配置。</p>}
-  </section>}
-
-  {savedProfiles.length > 0 && <div className="provider-roster-block">
-   {savedProfiles.length > 3 && <div className="provider-toolbar">
-    <div className="provider-search">
+  {savedProfiles.length > 0 && <section className="provider-roster-block" aria-labelledby="provider-roster-title">
+   <div className="provider-toolbar">
+    <h2 id="provider-roster-title">已添加的供应商</h2>
+    {demo && <span className="provider-preview-note">演示配置，仅供预览</span>}
+    {(savedProfiles.length > 3 || rosterQuery) && <div className="provider-search">
      <Search size={15} aria-hidden="true"/>
      <input
       value={rosterQuery}
       onChange={e => setRosterQuery(e.target.value)}
-      placeholder="查找供应商、域名或默认模型…"
+      placeholder="查找名称、地址或模型"
       aria-label="查找已保存的供应商"
      />
      {rosterQuery && <button type="button" className="provider-clear-btn" aria-label="清空查找" onClick={() => setRosterQuery('')}><X size={13}/></button>}
-    </div>
-   </div>}
+    </div>}
+    {!directoryOpen && <button type="button" className="button text-button" disabled={!!pending || !connections.presets.length}
+     onClick={() => { setShowDirectory(true); clearFeedback(); }}>
+     <CirclePlus size={15}/>添加供应商
+    </button>}
+   </div>
 
-   {visibleActive.length > 0 ? <div className="provider-card-grid" role="list" aria-label="已启用的供应商">
-    {visibleActive.map(profile => {
+   {visibleProfiles.length > 0 ? <ul className="provider-roster">
+    {visibleProfiles.map(profile => {
      const state = providerStatus(profile);
      const billing = billingBadgeInfo(profile);
-     const isDefaultReview = reviewConnectionId !== '' && reviewConnectionId === profile.id;
-     const isToggling = pending === 'toggle' && togglingId === profile.id;
-     return <article key={profile.id} className={`provider-card is-${billing.kind}${isDefaultReview ? ' is-default' : ''}`} role="listitem">
-      <div className="provider-card-top">
-       <button type="button" className="provider-card-identity" disabled={!!pending} onClick={() => openEditor(profile)}>
-        <ConnectionIcon id={resolveIcon(profile)} size={21}/>
-        <span className="provider-card-name-wrap">
-         <strong title={profile.name}>{profile.name}</strong>
-         <span className="provider-card-badges">
-          <span className={`provider-billing-pill is-${billing.kind}`}>{billing.label}</span>
-          {isDefaultReview && <span className="provider-tag is-accent">默认回顾</span>}
-          {reasoningBadgeLabel(profile.reasoningEffort) && <span className="provider-tag">{reasoningBadgeLabel(profile.reasoningEffort)}</span>}
-         </span>
-        </span>
-       </button>
-       <button
-        type="button"
-        role="switch"
-        aria-checked="true"
-        aria-label={`停用 ${profile.name}`}
-        title={demo ? '演示模式不可修改' : `停用 ${profile.name}`}
-        className="provider-switch"
-        disabled={demo || !!pending}
-        onClick={() => void toggleProvider(profile)}
-       >
-        {isToggling && <span className="visually-hidden">正在更新</span>}
-       </button>
-      </div>
-
-      <button type="button" className="provider-card-meta" disabled={!!pending} onClick={() => openEditor(profile)}>
-       <div><span>模型</span><strong title={profile.model || '未设置'}>{profile.model || '未设置默认模型'}</strong></div>
-       <div><span>接口</span><code title={profile.baseUrl}>{displayEndpoint(profile.baseUrl)} · {protocolLabels[resolveProtocol(profile)]}</code></div>
-      </button>
-
-      <div className="provider-card-foot">
-       <span className="provider-status-pill" data-status={state.kind}>
-        <span className="provider-status-dot" aria-hidden="true"/>
-        <span>{state.label}</span>
-       </span>
-       <button type="button" className="button text-button provider-card-edit" disabled={!!pending} onClick={() => openEditor(profile)}>
-        配置 <ChevronRight size={14}/>
-       </button>
-      </div>
-     </article>;
-    })}
-   </div> : rosterQuery && visibleDisabled.length === 0 ? <div className="empty provider-empty-card">
-    <h3>没有匹配的供应商</h3>
-    <p>试试更换关键词，或清空查找条件。</p>
-    <button type="button" className="button secondary" onClick={() => setRosterQuery('')}>清空查找</button>
-   </div> : null}
-
-   {visibleDisabled.length > 0 && <div className="provider-disabled-group">
-    <button type="button" className="provider-disabled-toggle" aria-expanded={showDisabled || !!rosterQuery} onClick={() => setShowDisabled(v => !v)}>
-     {showDisabled || rosterQuery ? <ChevronDown size={15}/> : <ChevronRight size={15}/>}
-     <span>已停用的供应商</span>
-     <span className="provider-disabled-count">{visibleDisabled.length}</span>
-    </button>
-    {(showDisabled || !!rosterQuery) && <div className="provider-roster is-disabled" role="list" aria-label="已停用的供应商">
-     {visibleDisabled.map(profile => <div key={profile.id} className="provider-row" role="listitem">
-      <button type="button" className="provider-row-main" disabled={!!pending} onClick={() => openEditor(profile)}>
-       <ConnectionIcon id={resolveIcon(profile)} size={20}/>
+     const reasoning = reasoningBadgeLabel(profile.reasoningEffort);
+     const keyLabel = profile.hasKey ? profile.keyHint || '已存密钥'
+      : profile.subscription ? 'Magpie' : profile.preset === 'gateway' ? '未设密钥' : '待填密钥';
+     const modelCount = selectedModels(profile).length;
+     const endpointCount = 1 + Object.keys(profile.otherEndpoints ?? {}).length;
+     return <li key={profile.id} className="provider-row" data-disabled={!!profile.disabled}>
+      <button type="button" className="provider-row-main" aria-label={`配置 ${profile.name}`} disabled={!!pending} onClick={() => openEditor(profile)}>
+       <ConnectionIcon id={resolveIcon(profile)} size={24}/>
        <span className="provider-row-copy">
         <span className="provider-row-title">
-         <strong>{profile.name}</strong>
-         <span className="provider-tag">已停用</span>
-         <span className="provider-tag">{providerCategoryLabel(profile)}</span>
+         <strong title={profile.name}>{profile.name}</strong>
+         {profile.disabled && <span className="provider-tag">已关闭</span>}
+         {state.kind === 'needs-model' && <span className="provider-tag">待设模型</span>}
+         <span className={`provider-billing-pill is-${billing.kind}`}>{billing.label}</span>
+         {endpointCount > 1 && <span className="provider-tag">{endpointCount} 个端点 · 默认 {protocolLabels[resolveProtocol(profile)]}</span>}
+         {reviewConnectionId === profile.id && <span className="provider-tag is-accent">工作回顾</span>}
+         {budget?.observer.connectionId === profile.id && <span className="provider-tag is-accent">AI 记忆</span>}
+         {budget?.observer.connectionId === profile.id && <span className="provider-tag is-accent">AI 记忆</span>}
+         {reasoning && <span className="provider-tag">{reasoning}</span>}
         </span>
-        <small className="provider-row-sub">
-         <span>{displayEndpoint(profile.baseUrl)}</span>
-         <span>·</span>
-         <span>{profile.model || '未设置默认模型'}</span>
+        <small className="provider-row-sub" title={profile.baseUrl}>
+         {displayEndpoint(profile.baseUrl)}
+         <span> · {modelCount} 个已选模型</span>
+         {profile.model && <span> · {profile.model}</span>}
         </small>
        </span>
       </button>
       <div className="provider-row-right">
-       <span className="provider-status-pill" data-status="disabled">
+       <span className="provider-status provider-row-key" data-status={state.kind} title={state.label}>
         <span className="provider-status-dot" aria-hidden="true"/>
-        <span>{profile.hasKey ? '密钥已保留' : '已停用'}</span>
+        {keyLabel}
        </span>
        <button
         type="button"
         role="switch"
-        aria-checked="false"
-        aria-label={`启用 ${profile.name}`}
-        title={demo ? '演示模式不可修改' : `启用 ${profile.name}`}
+        aria-checked={!profile.disabled}
+        aria-label={`${profile.disabled ? '启用' : '停用'} ${profile.name}`}
+        title={demo ? '演示模式不可修改' : undefined}
         className="provider-switch"
         disabled={demo || !!pending}
         onClick={() => void toggleProvider(profile)}
-       />
-       <button type="button" className="icon-button provider-row-chevron" aria-label={`配置 ${profile.name}`} disabled={!!pending} onClick={() => openEditor(profile)}>
-        <ChevronRight size={16}/>
+       >
+        {togglingId === profile.id && <span className="visually-hidden">正在更新</span>}
+       </button>
+       <button type="button" className="icon-button provider-row-chevron" aria-label={`打开 ${profile.name} 配置`} disabled={!!pending} onClick={() => openEditor(profile)}>
+        <ChevronRight size={13}/>
        </button>
       </div>
-     </div>)}
-    </div>}
-   </div>}
-  </div>}
+     </li>;
+    })}
+   </ul> : <p className="provider-empty-inline" role="status">没有匹配的已保存供应商。</p>}
+  </section>}
 
-  {children}
   {directoryOpen && <ProviderDirectory
    connections={connections}
-   discoveredCount={demo ? 0 : discoveredItems.length}
-   showClose={savedProfiles.length > 0}
-   onClose={() => setShowDirectory(false)}
-   onOpenImport={!demo && discoveredItems.length > 0 ? () => { setShowDirectory(false); setShowImport(true); } : undefined}
-   onChoose={(profile, pastedKey) => openEditor(profile, pastedKey)}
+   disabled={!!pending}
+   discoveredCount={discoveredItems.length}
+   onClose={savedProfiles.length > 0 ? () => { setShowDirectory(false); setShowImport(false); } : undefined}
+   onToggleImport={demo ? undefined : () => { setShowImport(value => !value); clearFeedback(); }}
+   onChoose={openEditor}
+   importPanel={!demo && showImport ? <section className="provider-import-panel" aria-labelledby="provider-import-title">
+    <div className="provider-import-head">
+     <div>
+      <h3 id="provider-import-title">从本机工具导入</h3>
+      <p>扫描本机工具和环境变量中的 API 配置。</p>
+     </div>
+     <div className="provider-import-actions">
+      {discoveredItems.length > 1 && <button type="button" className="button primary" disabled={!!pending} onClick={() => void importAllDiscovered(discoveredItems)}>
+       {pending === 'import' ? '正在导入…' : `全部导入（${discoveredItems.length}）`}
+      </button>}
+      <button type="button" className="button secondary" disabled={!!pending || discovery.kind === 'loading'} onClick={refreshDiscovery}>
+       <RefreshCw size={14}/>重新扫描
+      </button>
+     </div>
+    </div>
+    {discovery.kind === 'loading' && <p className="provider-empty-inline" role="status">正在扫描本机配置…</p>}
+    {discovery.kind === 'error' && <p className="inline-error provider-empty-inline" role="alert">{discovery.message}</p>}
+    {discovery.kind === 'ready' && (discoveredItems.length ? <ul className="provider-import-list">
+     {discoveredItems.map(({ id, source, profile }) => <li key={id}>
+      <ConnectionIcon id={resolveIcon(profile)} size={18}/>
+      <div className="provider-import-copy">
+       <div className="provider-row-title">
+        <strong>{profile.name}</strong>
+        <span className="provider-tag">{discoverySourceNames[source] ?? source}</span>
+       </div>
+       <small>{displayEndpoint(profile.baseUrl)}{profile.model ? ` · ${profile.model}` : ''} · {protocolLabels[resolveProtocol(profile)]}</small>
+      </div>
+      <button type="button" className="button secondary" disabled={!!pending} aria-label={`导入 ${profile.name}`} onClick={() => void importConnection(id)}>
+       导入
+      </button>
+     </li>)}
+    </ul> : <p className="provider-empty-inline">当前没有未导入的本机配置。</p>)}
+   </section> : undefined}
   />}
+  {children}
  </section>;
 }
 
@@ -1438,7 +1261,13 @@ export function ModelPicker({ profiles, profileId, model, onSelect, onModel, api
    <button className="button secondary" disabled={disabled || loading || !profile.ready} onClick={() => void load()}>{loading && <EagleMark flying/>}{loading ? '读取中' : '读取模型'}</button>
   </div>}
   {error && <p className="inline-error" role="alert">{error}</p>}
-  {profile && models.length > 0 && <Catalog models={models} value={model} onSelect={onModel} label="选择目录中的模型" disabled={disabled}/>}
+  {profile && (models.length > 0 || selectedModels(profile).length > 0) && <ModelCatalog
+   catalog={models.length ? models : selectedModels(profile)}
+   selected={model ? [{ id: model }] : []}
+   value={model}
+   disabled={disabled || loading}
+   onChange={(_, id) => onModel(id)}
+  />}
   {profile && reasoningBadgeLabel(profile.reasoningEffort) && <small className="muted">{reasoningBadgeLabel(profile.reasoningEffort)}</small>}
   {!demo && !profileId && selectable.length === 0 && <p className="muted"><Database size={13}/>添加供应商后，可用它提炼当前会话。</p>}
  </div>;

@@ -2,6 +2,8 @@ package studio
 
 import (
 	"encoding/json"
+	"errors"
+	"maps"
 
 	"github.com/xiejun23/Knooo/internal/distill"
 )
@@ -9,6 +11,52 @@ import (
 func modelKeyBinding(profile modelConnection, config distill.Config) []byte {
 	binding, _ := json.Marshal([4]string{profile.ID, profile.Preset, config.Provider, config.BaseURL})
 	return binding
+}
+
+// Existing single-endpoint secrets and per-endpoint usage IDs keep their original binding.
+func modelSecretBinding(profile modelConnection, config distill.Config) []byte {
+	if len(profile.OtherEndpoints) == 0 {
+		return modelKeyBinding(profile, config)
+	}
+	binding, _ := json.Marshal([]any{profile.ID, profile.Preset, profile.endpoints(config)})
+	return binding
+}
+
+// Only a previously saved protocol and address can use the stored key for a draft test.
+func (a *app) reusableKey(id string, preset string, current distill.Config) string {
+	previous, found := a.loadSavedModelConnection(id)
+	if !found || previous.Preset != preset {
+		return ""
+	}
+	config, err := previous.validatedConfig("")
+	if err != nil || previous.endpoints(config)[endpointProtocol(current)] != current.BaseURL {
+		return ""
+	}
+	return a.savedModelKey(previous, config)
+}
+
+// A default switch keeps the ciphertext. Removing an endpoint narrows the key's binding.
+func (a *app) keyForEndpointEdit(previous, current modelConnection, config distill.Config) (key string, keep bool, err error) {
+	oldConfig, err := previous.validatedConfig("")
+	if err != nil {
+		return "", false, nil
+	}
+	oldEndpoints := previous.endpoints(oldConfig)
+	newEndpoints := current.endpoints(config)
+	if maps.Equal(oldEndpoints, newEndpoints) {
+		return "", true, nil
+	}
+	key = a.savedModelKey(previous, oldConfig)
+	for protocol, address := range newEndpoints {
+		if oldEndpoints[protocol] == address {
+			continue
+		}
+		if key != "" && len(newEndpoints) > 1 {
+			return "", false, errors.New("新增或更改了端点，请重新填写密钥以授权这些地址，或选择清除已存密钥")
+		}
+		return "", false, nil
+	}
+	return key, false, nil
 }
 
 func (a *app) savedModelKey(profile modelConnection, config distill.Config) string {
@@ -26,7 +74,7 @@ func (a *app) unlockModelKey(profile modelConnection, config distill.Config, sec
 	if len(secret) == 0 {
 		return ""
 	}
-	key, err := protectModelKey(a.data, secret, modelKeyBinding(profile, config), true)
+	key, err := protectModelKey(a.data, secret, modelSecretBinding(profile, config), true)
 	if err != nil {
 		return ""
 	}
