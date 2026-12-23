@@ -67,7 +67,7 @@ func ResolveProjectScope(cwdOrProject string) ProjectIdentity {
 		}
 	}
 	abs := raw
-	if filepath.IsAbs(raw) || isWindowsStylePath(raw) || strings.HasPrefix(raw, `\\`) {
+	if filepath.IsAbs(raw) || strings.HasPrefix(raw, "/") || isWindowsStylePath(raw) || strings.HasPrefix(raw, `\\`) {
 		abs = raw
 	} else if resolved, err := filepath.Abs(raw); err == nil {
 		abs = resolved
@@ -211,7 +211,11 @@ func pathSegmentDepth(p string) int {
 }
 
 func normalizeProjectRootKey(raw, platform, wsl string) string {
-	s := strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
+	s := strings.TrimSpace(raw)
+	if runtime.GOOS == "windows" && (platform == "" || platform == "windows") {
+		s = canonicalWindowsPath(s)
+	}
+	s = strings.ReplaceAll(s, `\`, "/")
 	if s == "" {
 		return ""
 	}
