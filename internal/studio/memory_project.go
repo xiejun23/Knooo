@@ -212,9 +212,7 @@ func pathSegmentDepth(p string) int {
 
 func normalizeProjectRootKey(raw, platform, wsl string) string {
 	s := strings.TrimSpace(raw)
-	if runtime.GOOS == "windows" && (platform == "" || platform == "windows") {
-		s = canonicalWindowsPath(s)
-	}
+	s = canonicalLocalProjectPath(s, platform, wsl)
 	s = strings.ReplaceAll(s, `\`, "/")
 	if s == "" {
 		return ""

@@ -20,6 +20,9 @@ func canonicalWindowsPath(raw string) string {
 		return raw
 	}
 	clean := filepath.Clean(trimmed)
+	if resolved, ok := resolveExistingPath(clean); ok {
+		return resolved
+	}
 	source, err := windows.UTF16PtrFromString(clean)
 	if err != nil {
 		return raw
@@ -30,4 +33,11 @@ func canonicalWindowsPath(raw string) string {
 		return raw
 	}
 	return windows.UTF16ToString(buffer[:n])
+}
+
+func canonicalLocalProjectPath(raw, platform, _ string) string {
+	if platform != "" && platform != "windows" {
+		return raw
+	}
+	return canonicalWindowsPath(raw)
 }
