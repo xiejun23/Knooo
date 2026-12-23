@@ -38,7 +38,7 @@ func newObserverTest(t *testing.T, item sessions.Session, respond func(http.Resp
 		respond(w, r, batch)
 	}))
 	t.Cleanup(s.Close)
-	a := openReviewTestApp(t, t.TempDir(), item)
+	a := openReviewTestApp(t, "", item)
 	draft, _ := json.Marshal(modelConnection{Preset: "gateway", Name: "local test", BaseURL: s.URL + "/v1", Model: "large", SelectedModels: []distill.Model{{ID: "large"}, {ID: "small"}}, OutputBudget: 384})
 	var profile modelConnection
 	if err := json.Unmarshal([]byte(reviewTestRequest(t, a, "POST", "/api/connections", string(draft))), &profile); err != nil {
